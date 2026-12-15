@@ -415,6 +415,13 @@ def _render_filter_and_run_toolbar(
                 )
 
 
+_CHAPTER_TABLE_GRID_STYLE: str = (
+    "display: grid; "
+    "grid-template-columns: minmax(180px, 2.2fr) minmax(125px, 1.1fr) "
+    "repeat(3, minmax(92px, 0.9fr)) minmax(185px, 1.6fr);"
+)
+
+
 def _render_chapter_files_table(
     service: WorkspaceService,
     state: _ReaderListState,
@@ -434,19 +441,27 @@ def _render_chapter_files_table(
         )
         return
 
-    with ui.card().classes("amalgam-card !min-h-0 w-full p-0 overflow-hidden mt-3"):
-        with ui.element("div").classes(
-            "hidden md:grid md:grid-cols-12 gap-2 px-4 py-2.5 text-xs font-semibold "
-            "uppercase tracking-wider border-b border-[var(--amalgam-border-subtle)]"
-        ).style(
-            "background-color: var(--amalgam-surface-alt); color: var(--amalgam-text-muted);"
+    with (
+        ui.card().classes("amalgam-card !min-h-0 w-full p-0 overflow-x-auto mt-3"),
+        ui.column().classes("w-full min-w-[760px] gap-0"),
+    ):
+        with (
+            ui.element("div")
+            .classes(
+                "w-full gap-2 items-center px-4 py-3 text-xs font-bold uppercase tracking-wider "
+                "border-b-2 border-[var(--amalgam-border)]"
+            )
+            .style(
+                f"{_CHAPTER_TABLE_GRID_STYLE} "
+                "background-color: var(--amalgam-surface-alt); color: var(--amalgam-text);"
+            )
         ):
-            ui.label("Розділ").classes("col-span-4")
-            ui.label("Статус").classes("col-span-2")
-            ui.label("Оригінал").classes("col-span-1")
-            ui.label("Чорновик").classes("col-span-1")
-            ui.label("Редактура").classes("col-span-1")
-            ui.label("Дії").classes("col-span-3 text-right")
+            ui.label("Розділ")
+            ui.label("Статус")
+            ui.label("Оригінал").classes("text-center")
+            ui.label("Чорновик").classes("text-center")
+            ui.label("Редактура").classes("text-center")
+            ui.label("Дії").classes("text-right")
 
         for chapter in visible:
             _render_single_chapter_row(
@@ -467,10 +482,7 @@ def _render_single_chapter_row(
     is_highlighted = (
         state.highlighted_chapter_id is not None and chapter.id == state.highlighted_chapter_id
     )
-    row_cls = (
-        "grid grid-cols-1 md:grid-cols-12 gap-2 items-center px-4 py-3 "
-        "border-b border-[var(--amalgam-border-subtle)]"
-    )
+    row_cls = "w-full gap-2 items-center px-4 py-3 border-b border-[var(--amalgam-border-subtle)]"
     if is_highlighted:
         row_cls += " bg-[var(--amalgam-surface-alt)]"
 
@@ -530,8 +542,8 @@ def _render_single_chapter_row(
             ),
         )
 
-    with ui.element("div").classes(row_cls):
-        with ui.column().classes("col-span-1 md:col-span-4 gap-0.5 min-w-0"):
+    with ui.element("div").classes(row_cls).style(_CHAPTER_TABLE_GRID_STYLE):
+        with ui.column().classes("gap-0.5 min-w-0"):
             ui.label(f"Глава {chapter.chapter_number}. {chapter.title}").classes(
                 "font-semibold text-sm truncate w-full"
             )
@@ -541,13 +553,13 @@ def _render_single_chapter_row(
                 )
 
         with (
-            ui.row().classes("col-span-1 md:col-span-2 items-center"),
+            ui.row().classes("items-center"),
             ui.row().classes(f"amalgam-badge {badge_cls}"),
         ):
-                ui.icon(icon_name, size="14px")
-                ui.label(label_text)
+            ui.icon(icon_name, size="14px")
+            ui.label(label_text)
 
-        with ui.row().classes("col-span-1 items-center"):
+        with ui.row().classes("items-center justify-center"):
             _render_stage_file_button(
                 label="Файл",
                 icon="menu_book",
@@ -556,7 +568,7 @@ def _render_single_chapter_row(
                 on_click=lambda: open_stage_file("raw"),
             )
 
-        with ui.row().classes("col-span-1 items-center"):
+        with ui.row().classes("items-center justify-center"):
             _render_stage_file_button(
                 label="Файл",
                 icon="translate",
@@ -565,7 +577,7 @@ def _render_single_chapter_row(
                 on_click=lambda: open_stage_file("draft"),
             )
 
-        with ui.row().classes("col-span-1 items-center"):
+        with ui.row().classes("items-center justify-center"):
             _render_stage_file_button(
                 label="Файл",
                 icon="check_circle",
@@ -574,7 +586,7 @@ def _render_single_chapter_row(
                 on_click=lambda: open_stage_file("final"),
             )
 
-        with ui.row().classes("col-span-1 md:col-span-3 items-center md:justify-end gap-1.5"):
+        with ui.row().classes("items-center justify-end gap-1.5"):
             run_btn = ui.button(
                 "Перекласти",
                 icon="play_arrow",
