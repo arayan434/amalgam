@@ -7,7 +7,10 @@ import html
 import importlib
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +23,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, safe_resolve_path
 from app.core.exceptions import (
     AmalgamError,
     CircuitBreakerError,
@@ -80,6 +83,11 @@ logger = logging.getLogger(__name__)
 _ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset(
     {"submitted", "in_progress", "validating", "finalizing", "queued", "running"}
 )
+_STAGE_FILE_LABELS: dict[Literal["raw", "draft", "final"], str] = {
+    "raw": "Оригінал",
+    "draft": "Чорновик",
+    "final": "Редактура (Фінал)",
+}
 _TOKEN_RE: re.Pattern[str] = re.compile(r"\S+|\s+")
 _UNSET: Any = object()
 _NON_CJK_WORD_CLASS = (
@@ -131,6 +139,24 @@ class ChapterSummaryDTO:
     has_final: bool
     char_count: int
     updated_at: datetime
+    draft_char_count: int = 0
+    final_char_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ChapterStageFileDTO:
+    """Метадані та вміст окремого текстового файла етапу глави."""
+
+    chapter_id: int
+    project_id: int
+    chapter_number: int
+    chapter_title: str
+    stage: Literal["raw", "draft", "final"]
+    stage_label: str
+    text: str
+    file_path: Path | None
+    char_count: int
+    word_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +497,8 @@ def _chapter_to_summary_dto(chapter: Chapter) -> ChapterSummaryDTO:
         has_final=bool(chapter.final_text and chapter.final_text.strip()),
         char_count=len(chapter.raw_text),
         updated_at=chapter.updated_at,
+        draft_char_count=len(chapter.draft_text or ""),
+        final_char_count=len(chapter.final_text or ""),
     )
 
 
@@ -955,6 +983,8 @@ class WorkspaceService:
                     ),
                     func.length(func.coalesce(col(Chapter.raw_text), "")),
                     col(Chapter.updated_at),
+                    func.length(func.coalesce(col(Chapter.draft_text), "")),
+                    func.length(func.coalesce(col(Chapter.final_text), "")),
                 )
                 .where(col(Chapter.project_id) == project_id)
                 .order_by(col(Chapter.chapter_number).asc(), col(Chapter.id).asc())
@@ -972,6 +1002,8 @@ class WorkspaceService:
                 has_final=bool(has_final),
                 char_count=int(char_count),
                 updated_at=updated_at,
+                draft_char_count=int(draft_chars),
+                final_char_count=int(final_chars),
             )
             for (
                 cid,
@@ -984,6 +1016,8 @@ class WorkspaceService:
                 has_final,
                 char_count,
                 updated_at,
+                draft_chars,
+                final_chars,
             ) in rows
             if cid is not None
         ]
@@ -1073,11 +1107,13 @@ class WorkspaceService:
             new_text=new_text,
             footnotes_json=footnotes_json,
         )
+        self._safe_sync_chapter_stage_files(chapter_id)
         return _revision_to_dto(revision)
 
     def rollback_to_revision(self, chapter_id: int, revision_id: int) -> RevisionDTO:
         """Відкочує текст глави до вибраної ревізії без видалення історії."""
         revision = self._build_orchestrator().rollback_to_revision(chapter_id, revision_id)
+        self._safe_sync_chapter_stage_files(chapter_id)
         return _revision_to_dto(revision)
 
     def save_chapter_summary(self, chapter_id: int, summary_text: str) -> None:
@@ -1415,6 +1451,7 @@ class WorkspaceService:
             term_new=term_new,
             force_overwrite=force_overwrite,
         )
+        self._safe_sync_chapter_stage_files(chapter_id)
         return result.edited_text
 
     def list_system_events(
@@ -1489,9 +1526,12 @@ class WorkspaceService:
         """Запускає повний конвеєр або окремий етап перекладу/редактури для глави."""
         orchestrator = self._build_orchestrator()
         if mode == "full":
-            return orchestrator.run_chapter(chapter_id, force_overwrite=force_overwrite)
+            result = orchestrator.run_chapter(chapter_id, force_overwrite=force_overwrite)
+            self._safe_sync_chapter_stage_files(chapter_id)
+            return result
         if mode == "stage1":
             s1_result = orchestrator.run_stage1(chapter_id)
+            self._safe_sync_chapter_stage_files(chapter_id)
             return PipelineRunResult(
                 chapter_id=chapter_id,
                 final_status=ChapterStatus.EXTRACTED,
@@ -1500,6 +1540,7 @@ class WorkspaceService:
             )
         if mode == "stage2":
             s2_result = orchestrator.run_stage2(chapter_id)
+            self._safe_sync_chapter_stage_files(chapter_id)
             return PipelineRunResult(
                 chapter_id=chapter_id,
                 final_status=ChapterStatus.TRANSLATED,
@@ -1508,6 +1549,7 @@ class WorkspaceService:
             )
         if mode == "stage3":
             s3_result = orchestrator.run_stage3(chapter_id, force_overwrite=force_overwrite)
+            self._safe_sync_chapter_stage_files(chapter_id)
             return PipelineRunResult(
                 chapter_id=chapter_id,
                 final_status=ChapterStatus.EDITED,
@@ -1515,6 +1557,104 @@ class WorkspaceService:
                 flags=list(s3_result.flags),
             )
         raise PipelineError(f"Невідомий режим запуску конвеєра: '{mode}'.")
+
+    def materialize_chapter_stage_file(
+        self,
+        chapter_id: int,
+        stage: Literal["raw", "draft", "final"],
+    ) -> ChapterStageFileDTO:
+        """Матеріалізує текст етапу глави у .txt-файл під data/chapters/ і повертає DTO."""
+        if stage not in _STAGE_FILE_LABELS:
+            raise PipelineError(f"Невідомий етап файлу глави: '{stage}'.")
+
+        with get_session(self._engine) as session:
+            chapter = session.get(Chapter, chapter_id)
+            if chapter is None:
+                raise PipelineError(f"Главу id={chapter_id} не знайдено.")
+            project_id = chapter.project_id
+            chapter_number = chapter.chapter_number
+            chapter_title = chapter.title
+            if stage == "raw":
+                text = chapter.raw_text or ""
+            elif stage == "draft":
+                text = chapter.draft_text or ""
+            else:
+                text = chapter.final_text or ""
+
+        stage_label = _STAGE_FILE_LABELS[stage]
+        if not text.strip():
+            return ChapterStageFileDTO(
+                chapter_id=chapter_id,
+                project_id=project_id,
+                chapter_number=chapter_number,
+                chapter_title=chapter_title,
+                stage=stage,
+                stage_label=stage_label,
+                text="",
+                file_path=None,
+                char_count=0,
+                word_count=0,
+            )
+
+        target_path = safe_resolve_path(
+            self._settings.chapters_dir,
+            Path(f"project_{project_id}") / f"chapter_{chapter_number:04d}_{stage}.txt",
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_path.write_text(text, encoding="utf-8")
+            os.replace(tmp_path, target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        return ChapterStageFileDTO(
+            chapter_id=chapter_id,
+            project_id=project_id,
+            chapter_number=chapter_number,
+            chapter_title=chapter_title,
+            stage=stage,
+            stage_label=stage_label,
+            text=text,
+            file_path=target_path,
+            char_count=len(text),
+            word_count=len(text.split()),
+        )
+
+    def sync_chapter_stage_files(self, chapter_id: int) -> dict[str, Path]:
+        """Оновлює .txt-файли для всіх непорожніх етапів глави на диску."""
+        synced: dict[str, Path] = {}
+        stage_keys: tuple[Literal["raw", "draft", "final"], ...] = ("raw", "draft", "final")
+        for stage in stage_keys:
+            dto = self.materialize_chapter_stage_file(chapter_id, stage)
+            if dto.file_path is not None:
+                synced[stage] = dto.file_path
+        return synced
+
+    def _safe_sync_chapter_stage_files(self, chapter_id: int) -> None:
+        try:
+            self.sync_chapter_stage_files(chapter_id)
+        except OSError as exc:
+            logger.warning(
+                "Не вдалося оновити файли етапів глави id=%d (можливо, файл відкрито): %s",
+                chapter_id,
+                exc,
+            )
+
+    def open_chapter_stage_in_system_editor(self, file_path: Path | str) -> Path:
+        """Безпечно відкриває збережений файл етапу глави у системному редакторі ОС."""
+        resolved = safe_resolve_path(self._settings.chapters_dir, file_path)
+        if not resolved.is_file():
+            raise PipelineError(f"Файл етапу не знайдено: {resolved.name}")
+
+        if os.name == "nt" and hasattr(os, "startfile"):
+            os.startfile(str(resolved))  # noqa: S606
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(resolved)])  # noqa: S603, S607
+        else:
+            subprocess.Popen(["xdg-open", str(resolved)])  # noqa: S603, S607
+        return resolved
 
     def run_chapters_pipeline(
         self,
@@ -1632,6 +1772,7 @@ __all__ = [
     "BatchJobDTO",
     "BatchMiniReport",
     "BookExportSummaryDTO",
+    "ChapterStageFileDTO",
     "ChapterSummaryDTO",
     "ChapterWorkspaceDTO",
     "GlossaryTermDTO",

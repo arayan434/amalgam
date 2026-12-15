@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import io
 from collections.abc import AsyncIterator, Coroutine
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +18,17 @@ from nicegui import ui
 import main as main_module
 from app.core.config import Settings
 from app.core.exceptions import AmalgamError
-from app.db.models import GlossaryStatus
+from app.db.models import ChapterStatus, GlossaryStatus
 from app.db.session import create_db_engine, init_db
-from app.services.workspace_service import SupervisorFinding, WorkspaceService
+from app.services.workspace_service import (
+    ChapterStageFileDTO,
+    ChapterSummaryDTO,
+    SupervisorFinding,
+    WorkspaceService,
+)
 from app.ui import glossary_page as glossary_page_module
 from app.ui import import_export as import_export_module
+from app.ui import reader as reader_module
 from app.ui import supervisor_page as supervisor_page_module
 from app.ui.router import (
     DEFAULT_WINDOW_SIZE,
@@ -330,3 +337,60 @@ def test_glossary_helpers_and_async_offload_contracts() -> None:
     assert asyncio.iscoroutinefunction(supervisor_page_module._resolve_event_and_refresh)
     assert asyncio.iscoroutinefunction(supervisor_page_module._handle_deep_audit_click)
     assert asyncio.iscoroutinefunction(supervisor_page_module._handle_unlock_breaker)
+
+
+def test_reader_stage_matrix_filtering_and_file_stat_helpers() -> None:
+    now = datetime.now(UTC)
+    c1 = ChapterSummaryDTO(
+        id=1,
+        project_id=2,
+        chapter_number=1,
+        title="Пролог",
+        status=ChapterStatus.EDITED,
+        is_manually_edited=False,
+        has_draft=True,
+        has_final=True,
+        char_count=37,
+        updated_at=now,
+        draft_char_count=75,
+        final_char_count=75,
+    )
+    c3 = ChapterSummaryDTO(
+        id=3,
+        project_id=2,
+        chapter_number=3,
+        title="Підземелля тіней",
+        status=ChapterStatus.TRANSLATED,
+        is_manually_edited=True,
+        has_draft=True,
+        has_final=False,
+        char_count=8200,
+        updated_at=now,
+        draft_char_count=16400,
+        final_char_count=0,
+    )
+
+    assert [c.id for c in reader_module._filter_chapters([c1, c3], search_query="3")] == [3]
+    assert [
+        c.id
+        for c in reader_module._filter_chapters(
+            [c1, c3],
+            status_filter=ChapterStatus.EDITED.value,
+        )
+    ] == [1]
+    assert reader_module._format_char_hint(0) == "0 симв."
+    assert reader_module._format_char_hint(16400) == "16 400 симв."
+
+    stage_dto = ChapterStageFileDTO(
+        chapter_id=3,
+        project_id=2,
+        chapter_number=3,
+        chapter_title="Підземелля тіней",
+        stage="draft",
+        stage_label="Чорновик",
+        text="Привіт світе",
+        file_path=Path("chapter_0003_draft.txt"),
+        char_count=12,
+        word_count=2,
+    )
+    assert reader_module._format_stage_file_stats(stage_dto) == "12 симв. · 2 слів"

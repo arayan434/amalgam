@@ -151,6 +151,11 @@ class Settings(BaseSettings):
         """Директорія витягнутих ілюстрацій."""
         return self.resolved_data_dir / "media"
 
+    @property
+    def chapters_dir(self) -> Path:
+        """Директорія текстових файлів етапів глав (Оригінал / Чорновик / Фінал)."""
+        return self.resolved_data_dir / "chapters"
+
     def resolve_provider_credentials(self, model: str) -> tuple[str | None, str | None]:
         """Повертає (api_key, api_base) для вказаної моделі з налаштувань .env."""
         provider = _detect_provider_from_model(model)
@@ -171,6 +176,7 @@ class Settings(BaseSettings):
             self.backups_dir,
             self.covers_dir,
             self.media_dir,
+            self.chapters_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

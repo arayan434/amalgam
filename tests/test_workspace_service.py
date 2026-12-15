@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -15,6 +17,7 @@ from pydantic import SecretStr
 from app.core.config import Settings
 from app.core.exceptions import (
     CircuitBreakerError,
+    PathSecurityError,
     PipelineError,
     PresetNotFoundError,
     SafetyRefusalError,
@@ -868,3 +871,78 @@ def test_workspace_list_available_models_delegates_to_catalog(tmp_data_dir: Path
         assert cached.from_cache is True
     finally:
         engine.dispose()
+
+
+def test_workspace_chapter_stage_files_materialization_and_system_open(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Stage Files Novel", language_preset_id=preset_id)
+
+    with get_session(service._engine) as session:
+        ch = Chapter(
+            project_id=project.id,
+            chapter_number=3,
+            title="Третя глава",
+            status=ChapterStatus.TRANSLATED,
+            raw_text="Оригінал третьої глави.",
+            draft_text="Чорновий переклад третьої глави.",
+            final_text=None,
+            content_hash="hash-stage-ch3",
+        )
+        session.add(ch)
+        session.flush()
+        assert ch.id is not None
+        ch_id = ch.id
+
+    summaries = service.list_chapters(project.id)
+    assert len(summaries) == 1
+    assert summaries[0].char_count == len("Оригінал третьої глави.")
+    assert summaries[0].draft_char_count == len("Чорновий переклад третьої глави.")
+    assert summaries[0].final_char_count == 0
+
+    raw_dto = service.materialize_chapter_stage_file(ch_id, "raw")
+    draft_dto = service.materialize_chapter_stage_file(ch_id, "draft")
+    final_dto = service.materialize_chapter_stage_file(ch_id, "final")
+
+    assert raw_dto.file_path is not None
+    assert raw_dto.file_path.name == "chapter_0003_raw.txt"
+    assert raw_dto.file_path.read_text(encoding="utf-8") == "Оригінал третьої глави."
+    assert raw_dto.word_count == 3
+
+    assert draft_dto.file_path is not None
+    assert draft_dto.file_path.name == "chapter_0003_draft.txt"
+    assert draft_dto.file_path.read_text(encoding="utf-8") == "Чорновий переклад третьої глави."
+
+    assert final_dto.file_path is None
+    assert final_dto.char_count == 0
+
+    # Збереження ручної правки фіналу синхронізує фінальний .txt файл
+    service.save_manual_edit(ch_id, stage=RevisionStage.FINAL, new_text="Фінальна редактура.")
+    synced_final = service.materialize_chapter_stage_file(ch_id, "final")
+    assert synced_final.file_path is not None
+    assert synced_final.file_path.read_text(encoding="utf-8") == "Фінальна редактура."
+
+    # Захист CWE-22 та виклик системного відкривача файлів
+    with pytest.raises(PathSecurityError):
+        service.open_chapter_stage_in_system_editor(tmp_data_dir / "outside.txt")
+
+    with pytest.raises(PipelineError):
+        service.open_chapter_stage_in_system_editor(
+            service._settings.chapters_dir / "nonexistent.txt"
+        )
+
+    opened_paths: list[str] = []
+    if hasattr(os, "startfile"):
+        monkeypatch.setattr(os, "startfile", lambda p: opened_paths.append(p))
+    else:
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda args: opened_paths.append(str(args[-1])),
+        )
+
+    opened = service.open_chapter_stage_in_system_editor(draft_dto.file_path)
+    assert opened == draft_dto.file_path.resolve()
+    assert opened_paths == [str(draft_dto.file_path.resolve())]
