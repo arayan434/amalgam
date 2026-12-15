@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
+import pytest
 from nicegui import app as nicegui_app
+from nicegui import ui
 
+import main as main_module
 from app.core.config import Settings
 from app.db.session import create_db_engine, init_db
 from app.services.workspace_service import WorkspaceService
-from app.ui.router import register_all_pages
+from app.ui.router import (
+    DEFAULT_WINDOW_SIZE,
+    MIN_WINDOW_SIZE,
+    configure_native_window,
+    register_all_pages,
+    run_web_ui,
+)
 
 UI_DIR: Path = Path(__file__).resolve().parents[1] / "app" / "ui"
 
@@ -96,3 +106,52 @@ def test_register_all_pages_registers_expected_routes(tmp_data_dir: Path) -> Non
         assert expected_paths.issubset(registered_paths)
     finally:
         engine.dispose()
+
+
+def test_native_window_configuration_and_run_web_ui(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _fake_ui_run(**kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(ui, "run", _fake_ui_run)
+
+    settings = Settings(data_dir=tmp_data_dir)
+    engine = create_db_engine(settings.db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+        service = WorkspaceService(engine=engine, settings=settings)
+
+        configure_native_window()
+        assert nicegui_app.native.window_args["resizable"] is True
+        assert nicegui_app.native.window_args["min_size"] == MIN_WINDOW_SIZE
+        assert nicegui_app.native.settings["ALLOW_DOWNLOADS"] is True
+
+        run_web_ui(
+            host="127.0.0.1",
+            port=8080,
+            native=True,
+            window_size=DEFAULT_WINDOW_SIZE,
+            service=service,
+        )
+        assert captured["native"] is True
+        assert captured["show"] is False
+        assert captured["window_size"] == DEFAULT_WINDOW_SIZE
+        assert captured["language"] == "uk"
+        assert captured["title"] == "Amalgam"
+    finally:
+        engine.dispose()
+
+
+def test_main_cli_defaults_to_native_window_and_supports_init_only() -> None:
+    default_args = main_module._parse_args([])
+    assert default_args.init_only is False
+    assert default_args.serve is False
+    assert default_args.tray is False
+    assert (default_args.width, default_args.height) == DEFAULT_WINDOW_SIZE
+
+    init_args = main_module._parse_args(["--init-only"])
+    assert init_args.init_only is True
