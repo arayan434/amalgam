@@ -33,6 +33,11 @@ from app.core.exceptions import (
     PresetNotFoundError,
     SafetyRefusalError,
 )
+from app.core.logging_config import (
+    collect_configured_secrets,
+    count_rotated_log_files,
+    read_log_tail,
+)
 from app.db.models import (
     ApiUsageLog,
     BatchJob,
@@ -157,6 +162,18 @@ class ChapterStageFileDTO:
     file_path: Path | None
     char_count: int
     word_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class LogFileStatusDTO:
+    """Стан централізованого файлу логів і останні замасковані рядки."""
+
+    log_path: Path
+    logs_dir: Path
+    exists: bool
+    size_bytes: int
+    rotated_count: int
+    recent_lines: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1642,12 +1659,8 @@ class WorkspaceService:
                 exc,
             )
 
-    def open_chapter_stage_in_system_editor(self, file_path: Path | str) -> Path:
-        """Безпечно відкриває збережений файл етапу глави у системному редакторі ОС."""
-        resolved = safe_resolve_path(self._settings.chapters_dir, file_path)
-        if not resolved.is_file():
-            raise PipelineError(f"Файл етапу не знайдено: {resolved.name}")
-
+    def _open_path_in_os(self, resolved: Path) -> Path:
+        """Відкриває перевірений локальний файл у системній програмі ОС."""
         if os.name == "nt" and hasattr(os, "startfile"):
             os.startfile(str(resolved))  # noqa: S606
         elif sys.platform == "darwin":
@@ -1655,6 +1668,43 @@ class WorkspaceService:
         else:
             subprocess.Popen(["xdg-open", str(resolved)])  # noqa: S603, S607
         return resolved
+
+    def open_chapter_stage_in_system_editor(self, file_path: Path | str) -> Path:
+        """Безпечно відкриває збережений файл етапу глави у системному редакторі ОС."""
+        resolved = safe_resolve_path(self._settings.chapters_dir, file_path)
+        if not resolved.is_file():
+            raise PipelineError(f"Файл етапу не знайдено: {resolved.name}")
+        return self._open_path_in_os(resolved)
+
+    def get_log_file_status(self, *, max_lines: int = 120) -> LogFileStatusDTO:
+        """Повертає метадані централізованого файлу логів і його останні рядки."""
+        log_path = self._settings.log_file_path
+        logs_dir = self._settings.logs_dir
+        exists = log_path.is_file()
+        size_bytes = log_path.stat().st_size if exists else 0
+        rotated_count = count_rotated_log_files(log_path)
+        secrets = collect_configured_secrets(self._settings)
+        recent = tuple(
+            read_log_tail(log_path, max_lines=max_lines, extra_secrets=secrets)
+        )
+        return LogFileStatusDTO(
+            log_path=log_path,
+            logs_dir=logs_dir,
+            exists=exists,
+            size_bytes=size_bytes,
+            rotated_count=rotated_count,
+            recent_lines=recent,
+        )
+
+    def open_log_file_in_system_editor(self) -> Path:
+        """Відкриває централізований файл логів у системному текстовому редакторі ОС."""
+        self._settings.logs_dir.mkdir(parents=True, exist_ok=True)
+        resolved = safe_resolve_path(self._settings.logs_dir, self._settings.log_file_path)
+        if not resolved.is_file():
+            logger.info("Створено файл централізованого журналу: %s", resolved)
+            if not resolved.is_file():
+                resolved.write_text("", encoding="utf-8")
+        return self._open_path_in_os(resolved)
 
     def run_chapters_pipeline(
         self,
@@ -1776,6 +1826,7 @@ __all__ = [
     "ChapterSummaryDTO",
     "ChapterWorkspaceDTO",
     "GlossaryTermDTO",
+    "LogFileStatusDTO",
     "ModelCatalogResultDTO",
     "PipelineRunResult",
     "PresetDTO",

@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from nicegui import app as nicegui_app
 
 from app.core.config import Settings, get_settings
+from app.core.logging_config import configure_logging
 from app.db.session import init_db, reset_default_engine
 from app.services.batch_manager import AmalgamScheduler
 from app.services.supervisor import SystemEventDTO
@@ -20,12 +21,9 @@ from app.ui.tray import AmalgamTrayApp, run_desktop_runtime
 logger = logging.getLogger(__name__)
 
 
-def _configure_logging() -> None:
-    """Ідемпотентно налаштовує стандартне логування без виведення секретів."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    )
+def _configure_logging(settings: Settings | None = None) -> None:
+    """Ідемпотентно налаштовує консольне та централізоване файлове логування без секретів."""
+    configure_logging(settings, basic_config_fn=logging.basicConfig)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -183,9 +181,19 @@ def _run_tray_mode(settings: Settings) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     """Ініціалізує БД та запускає Amalgam (за замовчуванням — окреме вікно без браузера)."""
     multiprocessing.freeze_support()
-    _configure_logging()
     args = _parse_args(argv)
     settings = get_settings()
+    _configure_logging(settings)
+    mode_name = (
+        "init-only"
+        if args.init_only
+        else "tray"
+        if args.tray
+        else "serve"
+        if args.serve
+        else "native"
+    )
+    logger.info("Старт Amalgam (режим=%s, файл_логів=%s)", mode_name, settings.log_file_path)
     init_db(settings=settings)
 
     if args.init_only:

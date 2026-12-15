@@ -536,6 +536,86 @@ async def _render_usage_analytics_section(
             )
 
 
+def _format_log_size_label(size_bytes: int, rotated_count: int) -> str:
+    """Форматує розмір основного файлу логів і кількість збережених копій."""
+    if size_bytes <= 0:
+        size_text = "0 Б"
+    elif size_bytes < 1024:
+        size_text = f"{size_bytes} Б"
+    else:
+        size_text = f"{size_bytes / 1024:.1f} КБ"
+    return f"Розмір: {size_text} · Файлів ротації: {rotated_count}"
+
+
+async def _render_system_logs_section(service: WorkspaceService) -> None:
+    """Секція централізованого журналу логів із переглядом та відкриттям у редакторі."""
+    with ui.card().classes("amalgam-card !min-h-0 w-full p-5 gap-3"):
+        _render_section_heading(icon="article", title="Централізований журнал логів")
+        ui.label(
+            "Усі події програми, запити до LLM, попередження й помилки автоматично записуються "
+            "у єдиний файл журналу з ротацією та маскуванням API-ключів."
+        ).classes("text-sm text-[var(--amalgam-text-muted)]")
+
+        @ui.refreshable
+        async def logs_area() -> None:
+            status = await asyncio.to_thread(service.get_log_file_status, max_lines=100)
+            with ui.row().classes(
+                "w-full items-center justify-between gap-2 flex-wrap px-3 py-2 rounded-md "
+                "border border-[var(--amalgam-border-subtle)]"
+            ):
+                with ui.column().classes("gap-0 min-w-0 flex-1"):
+                    ui.label(str(status.log_path)).classes(
+                        "text-xs font-mono break-all"
+                    )
+                    ui.label(
+                        _format_log_size_label(status.size_bytes, status.rotated_count)
+                    ).classes("text-xs text-[var(--amalgam-text-muted)]")
+
+                with ui.row().classes("items-center gap-2 shrink-0"):
+                    async def _open_in_editor() -> None:
+                        try:
+                            opened = await asyncio.to_thread(
+                                service.open_log_file_in_system_editor
+                            )
+                        except AmalgamError as exc:
+                            ui.notify(str(exc), type="negative")
+                            return
+                        ui.notify(f"Відкрито файл логів: {opened.name}", type="positive")
+
+                    ui.button(
+                        "Оновити",
+                        icon="refresh",
+                        on_click=logs_area.refresh,
+                    ).props("outline dense")
+                    ui.button(
+                        "Відкрити файл логів",
+                        icon="open_in_new",
+                        on_click=_open_in_editor,
+                    ).props("dense")
+
+            with ui.expansion(
+                text="Останні записи журналу (до 100 рядків)",
+                icon="terminal",
+                value=False,
+            ).classes(
+                "w-full rounded-md border border-[var(--amalgam-border-subtle)]"
+            ):
+                if not status.recent_lines:
+                    ui.label("Журнал поки порожній.").classes(
+                        "text-sm text-[var(--amalgam-text-muted)] p-3"
+                    )
+                else:
+                    with ui.column().classes(
+                        "w-full max-h-[280px] overflow-y-auto p-3 "
+                        "bg-[var(--amalgam-surface-alt)]"
+                    ):
+                        ui.label("\n".join(status.recent_lines)).classes(
+                            "whitespace-pre-wrap font-mono text-xs leading-relaxed m-0 break-all"
+                        )
+
+        await logs_area()
+
+
 def _render_missing_project_card(message: str) -> None:
     """Рендерить повідомлення про відсутність проєкту з поверненням на дашборд."""
     with ui.card().classes("amalgam-card !min-h-0 w-full max-w-xl p-5 gap-3"):
@@ -565,6 +645,7 @@ async def _render_app_settings_view(service: WorkspaceService) -> None:
             on_preset_saved=lambda: None,
         )
         await _render_usage_analytics_section(service, None)
+        await _render_system_logs_section(service)
 
 
 async def _render_project_settings_view(service: WorkspaceService, project_id: int) -> None:

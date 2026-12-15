@@ -89,11 +89,14 @@ class Settings(BaseSettings):
     app_host: str = Field(default="127.0.0.1")
     app_port: int = Field(default=8080, ge=1, le=65535)
 
-    # Директорії проєкту
+    # Директорії проєкту та журналювання
     base_dir: Path = Field(default=DEFAULT_BASE_DIR)
     data_dir: Path | None = Field(default=None)
     presets_dir: Path | None = Field(default=None)
     db_filename: str = Field(default="amalgam.db")
+    log_filename: str = Field(default="amalgam.log")
+    log_max_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    log_backup_count: int = Field(default=5, ge=1, le=20)
 
     # API-ключі LLM-провайдерів (SecretStr маскує значення у логах/repr)
     gemini_api_key: SecretStr | None = Field(default=None)
@@ -156,6 +159,16 @@ class Settings(BaseSettings):
         """Директорія текстових файлів етапів глав (Оригінал / Чорновик / Фінал)."""
         return self.resolved_data_dir / "chapters"
 
+    @property
+    def logs_dir(self) -> Path:
+        """Директорія централізованих файлів журналу роботи."""
+        return self.resolved_data_dir / "logs"
+
+    @property
+    def log_file_path(self) -> Path:
+        """Повертає безпечний абсолютний шлях до основного файлу логів."""
+        return safe_resolve_path(self.logs_dir, self.log_filename)
+
     def resolve_provider_credentials(self, model: str) -> tuple[str | None, str | None]:
         """Повертає (api_key, api_base) для вказаної моделі з налаштувань .env."""
         provider = _detect_provider_from_model(model)
@@ -177,6 +190,7 @@ class Settings(BaseSettings):
             self.covers_dir,
             self.media_dir,
             self.chapters_dir,
+            self.logs_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

@@ -113,6 +113,7 @@ def run_web_ui(
             show=False,
             reload=False,
             show_welcome_message=False,
+            log_config=None,
         )
         return
 
@@ -125,4 +126,5 @@ def run_web_ui(
         show=show,
         reload=False,
         show_welcome_message=False,
+        log_config=None,
     )
