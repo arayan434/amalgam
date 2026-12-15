@@ -12,10 +12,13 @@ from nicegui import ui
 from app.core.exceptions import AmalgamError
 from app.services.workspace_service import (
     ApiKeyStatusDTO,
+    ModelCatalogResultDTO,
     PresetDTO,
     ProjectCardDTO,
     UsageSummaryDTO,
     WorkspaceService,
+    build_model_select_options,
+    format_model_catalog_summary,
 )
 from app.ui.theme import (
     THEME_MODE_LABELS,
@@ -164,8 +167,9 @@ def _render_project_models_form(
     service: WorkspaceService,
     card: ProjectCardDTO,
     presets: list[PresetDTO],
+    catalog: ModelCatalogResultDTO,
 ) -> None:
-    """Рендерить поля моделей LLM, профілю й автопілоту для конкретного проєкту."""
+    """Рендерить поля моделей LLM (зі списком із API), профілю й автопілоту."""
     preset_options = _preset_options_map(presets)
     current_preset = (
         card.language_preset_id
@@ -173,23 +177,80 @@ def _render_project_models_form(
         else 0
     )
 
+    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+        catalog_status_label = ui.label(format_model_catalog_summary(catalog)).classes(
+            "text-xs text-[var(--amalgam-text-muted)]"
+        )
+        refresh_models_btn = ui.button(
+            "Оновити моделі з API",
+            icon="refresh",
+        ).props("outline dense size=sm")
+
+    def _options_for(val: str | None) -> dict[str, str]:
+        return build_model_select_options(catalog.models, val)
+
     with ui.grid(columns=2).classes("w-full gap-3"):
-        stage1_input = ui.input(
-            "Модель Етапу 1 (NER і саммарі)",
-            value=card.stage1_model,
+        stage1_select = ui.select(
+            options=_options_for(card.stage1_model),
+            label="Модель Етапу 1 (NER і саммарі)",
+            value=card.stage1_model or None,
+            with_input=True,
+            new_value_mode="add-unique",
         ).classes("w-full")
-        stage2_input = ui.input(
-            "Модель Етапу 2 (Переклад)",
-            value=card.stage2_model,
+        stage2_select = ui.select(
+            options=_options_for(card.stage2_model),
+            label="Модель Етапу 2 (Переклад)",
+            value=card.stage2_model or None,
+            with_input=True,
+            new_value_mode="add-unique",
         ).classes("w-full")
-        stage3_input = ui.input(
-            "Модель Етапу 3 (Редактура)",
-            value=card.stage3_model,
+        stage3_select = ui.select(
+            options=_options_for(card.stage3_model),
+            label="Модель Етапу 3 (Редактура)",
+            value=card.stage3_model or None,
+            with_input=True,
+            new_value_mode="add-unique",
         ).classes("w-full")
-        supervisor_input = ui.input(
-            "Модель AI-Супервізора",
-            value=card.supervisor_model,
+        supervisor_select = ui.select(
+            options=_options_for(card.supervisor_model),
+            label="Модель AI-Супервізора",
+            value=card.supervisor_model or None,
+            with_input=True,
+            new_value_mode="add-unique",
         ).classes("w-full")
+
+    is_refreshing_models = False
+
+    async def _refresh_models() -> None:
+        nonlocal is_refreshing_models
+        if is_refreshing_models:
+            return
+        is_refreshing_models = True
+        if not refresh_models_btn.is_deleted:
+            refresh_models_btn.disable()
+        try:
+            refreshed = await asyncio.to_thread(service.list_available_models, force_refresh=True)
+        except AmalgamError as exc:
+            ui.notify(str(exc), type="negative")
+            return
+        finally:
+            is_refreshing_models = False
+            if not refresh_models_btn.is_deleted:
+                refresh_models_btn.enable()
+
+        for sel in (stage1_select, stage2_select, stage3_select, supervisor_select):
+            if sel.is_deleted:
+                continue
+            current_val = str(sel.value or "").strip()
+            sel.set_options(
+                build_model_select_options(refreshed.models, current_val),
+                value=current_val or None,
+            )
+        if not catalog_status_label.is_deleted:
+            catalog_status_label.text = format_model_catalog_summary(refreshed)
+        ui.notify(f"Завантажено моделей з API: {len(refreshed.models)}", type="positive")
+
+    refresh_models_btn.on_click(_refresh_models)
 
     preset_select = ui.select(
         preset_options,
@@ -210,10 +271,10 @@ def _render_project_models_form(
         preset_val = preset_select.value
         selected_preset_id = None if preset_val in (None, 0, "0", "") else int(preset_val)
         autopilot_mode = bool(autopilot_switch.value)
-        stage1_model = str(stage1_input.value or "")
-        stage2_model = str(stage2_input.value or "")
-        stage3_model = str(stage3_input.value or "")
-        supervisor_model = str(supervisor_input.value or "")
+        stage1_model = str(stage1_select.value or "").strip()
+        stage2_model = str(stage2_select.value or "").strip()
+        stage3_model = str(stage3_select.value or "").strip()
+        supervisor_model = str(supervisor_select.value or "").strip()
 
         is_saving = True
         if not save_btn.is_deleted:
@@ -251,7 +312,8 @@ async def _render_project_models_section(
         if project_id is not None:
             card = await asyncio.to_thread(service.get_project_card, project_id)
             presets = await asyncio.to_thread(service.list_presets)
-            _render_project_models_form(service, card, presets)
+            catalog = await asyncio.to_thread(service.list_available_models)
+            _render_project_models_form(service, card, presets, catalog)
             return
 
         cards = await asyncio.to_thread(service.list_project_cards)
@@ -269,7 +331,8 @@ async def _render_project_models_section(
         async def render_selected_form(selected_id: int) -> None:
             card = await asyncio.to_thread(service.get_project_card, selected_id)
             presets = await asyncio.to_thread(service.list_presets)
-            _render_project_models_form(service, card, presets)
+            catalog = await asyncio.to_thread(service.list_available_models)
+            _render_project_models_form(service, card, presets, catalog)
 
         project_select = ui.select(
             project_options,

@@ -57,6 +57,14 @@ from app.services.glossary import (
 )
 from app.services.ingestor import IngestCommitResult, IngestPreview, SmartIngestor
 from app.services.llm_gateway import LLMGateway
+from app.services.model_catalog import (
+    AvailableModelDTO,
+    ModelCatalogResultDTO,
+    ModelCatalogService,
+    ProviderModelStatusDTO,
+    build_model_select_options,
+    format_model_catalog_summary,
+)
 from app.services.pipeline import FlagItem, FootnoteItem, PipelineOrchestrator, PipelineRunResult
 from app.services.scraper import WebScraper
 from app.services.supervisor import (
@@ -521,9 +529,11 @@ class WorkspaceService:
         *,
         engine: Engine | None = None,
         settings: Settings | None = None,
+        model_catalog: ModelCatalogService | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._engine = engine or get_engine(self._settings)
+        self._model_catalog = model_catalog or ModelCatalogService(settings=self._settings)
         self._glossary_service = GlossaryService(engine=self._engine, settings=self._settings)
         self._chronology_service = ChronologyService(engine=self._engine, settings=self._settings)
         self._preset_service = PresetService(engine=self._engine, settings=self._settings)
@@ -1616,10 +1626,15 @@ class WorkspaceService:
             book_title=book_title,
         )
 
+    def list_available_models(self, *, force_refresh: bool = False) -> ModelCatalogResultDTO:
+        """Повертає каталог доступних моделей LLM із підключених API провайдерів."""
+        return self._model_catalog.list_available_models(force_refresh=force_refresh)
+
 
 __all__ = [
     "AlignedParagraphRow",
     "ApiKeyStatusDTO",
+    "AvailableModelDTO",
     "BackupInfo",
     "BatchJobDTO",
     "BatchMiniReport",
@@ -1627,9 +1642,11 @@ __all__ = [
     "ChapterSummaryDTO",
     "ChapterWorkspaceDTO",
     "GlossaryTermDTO",
+    "ModelCatalogResultDTO",
     "PipelineRunResult",
     "PresetDTO",
     "ProjectCardDTO",
+    "ProviderModelStatusDTO",
     "RevisionDTO",
     "SupervisorAuditReport",
     "SupervisorFinding",
@@ -1637,6 +1654,8 @@ __all__ = [
     "UsageSummaryDTO",
     "WorkspaceService",
     "build_aligned_paragraphs",
+    "build_model_select_options",
     "compute_word_diff_html",
+    "format_model_catalog_summary",
     "render_highlighted_paragraph_html",
 ]

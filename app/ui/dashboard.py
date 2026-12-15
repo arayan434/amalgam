@@ -15,6 +15,8 @@ from app.services.workspace_service import (
     PresetDTO,
     ProjectCardDTO,
     WorkspaceService,
+    build_model_select_options,
+    format_model_catalog_summary,
 )
 from app.ui.theme import (
     build_page_shell,
@@ -156,6 +158,7 @@ def _build_create_project_dialog(
     async def _open_dialog() -> None:
         try:
             presets = await asyncio.to_thread(service.list_presets)
+            catalog = await asyncio.to_thread(service.list_available_models)
         except AmalgamError as exc:
             ui.notify(str(exc), type="negative")
             return
@@ -187,11 +190,85 @@ def _build_create_project_dialog(
                 value=default_preset,
             ).classes("w-full")
             autopilot_switch = ui.switch("Автопілот конвеєра", value=True)
+            initial_model_options = build_model_select_options(catalog.models)
             with ui.expansion("Моделі LLM (опціонально)", icon="tune").classes("w-full"):
-                stage1_input = ui.input("Модель Етапу 1 (NER і саммарі)").classes("w-full")
-                stage2_input = ui.input("Модель Етапу 2 (Переклад)").classes("w-full")
-                stage3_input = ui.input("Модель Етапу 3 (Редактура)").classes("w-full")
-                supervisor_input = ui.input("Модель AI-Супервізора").classes("w-full")
+                with ui.row().classes("w-full items-center justify-between gap-2 pb-1"):
+                    catalog_status_label = ui.label(
+                        format_model_catalog_summary(catalog)
+                    ).classes("text-xs text-[var(--amalgam-text-muted)]")
+                    refresh_models_btn = ui.button("Оновити з API", icon="refresh").props(
+                        "outline dense size=sm"
+                    )
+                stage1_input = ui.select(
+                    options=dict(initial_model_options),
+                    label="Модель Етапу 1 (NER і саммарі)",
+                    value=None,
+                    clearable=True,
+                    with_input=True,
+                    new_value_mode="add-unique",
+                ).classes("w-full")
+                stage2_input = ui.select(
+                    options=dict(initial_model_options),
+                    label="Модель Етапу 2 (Переклад)",
+                    value=None,
+                    clearable=True,
+                    with_input=True,
+                    new_value_mode="add-unique",
+                ).classes("w-full")
+                stage3_input = ui.select(
+                    options=dict(initial_model_options),
+                    label="Модель Етапу 3 (Редактура)",
+                    value=None,
+                    clearable=True,
+                    with_input=True,
+                    new_value_mode="add-unique",
+                ).classes("w-full")
+                supervisor_input = ui.select(
+                    options=dict(initial_model_options),
+                    label="Модель AI-Супервізора",
+                    value=None,
+                    clearable=True,
+                    with_input=True,
+                    new_value_mode="add-unique",
+                ).classes("w-full")
+
+            is_refreshing_models = False
+
+            async def _refresh_models() -> None:
+                nonlocal is_refreshing_models
+                if is_refreshing_models or dialog.is_deleted:
+                    return
+                is_refreshing_models = True
+                if not refresh_models_btn.is_deleted:
+                    refresh_models_btn.disable()
+                try:
+                    refreshed = await asyncio.to_thread(
+                        service.list_available_models,
+                        force_refresh=True,
+                    )
+                except AmalgamError as exc:
+                    ui.notify(str(exc), type="negative")
+                    return
+                finally:
+                    is_refreshing_models = False
+                    if not refresh_models_btn.is_deleted:
+                        refresh_models_btn.enable()
+
+                if dialog.is_deleted:
+                    return
+                for sel in (stage1_input, stage2_input, stage3_input, supervisor_input):
+                    if sel.is_deleted:
+                        continue
+                    current_val = str(sel.value or "").strip()
+                    sel.set_options(
+                        build_model_select_options(refreshed.models, current_val),
+                        value=current_val or None,
+                    )
+                if not catalog_status_label.is_deleted:
+                    catalog_status_label.text = format_model_catalog_summary(refreshed)
+                ui.notify(f"Завантажено моделей з API: {len(refreshed.models)}", type="positive")
+
+            refresh_models_btn.on_click(_refresh_models)
 
             with ui.row().classes("w-full justify-end gap-2 pt-2"):
                 cancel_btn = ui.button("Скасувати", on_click=_cancel_dialog).props("flat")

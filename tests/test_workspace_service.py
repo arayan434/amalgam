@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -34,6 +35,7 @@ from app.db.models import (
 )
 from app.db.session import create_db_engine, get_session, init_db
 from app.services.batch_manager import BatchJobDTO
+from app.services.model_catalog import ModelCatalogService
 from app.services.pipeline import (
     FlagItem,
     FootnoteItem,
@@ -827,3 +829,42 @@ def test_workspace_run_facade_methods_and_batch_submission(tmp_data_dir: Path) -
         stage="stage2",
         chapter_ids=[c1_id, c2_id],
     )
+
+
+def test_workspace_list_available_models_delegates_to_catalog(tmp_data_dir: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_data_dir,
+        gemini_api_key=SecretStr("AIzaFacadeTest12345"),
+        openai_api_key=None,
+        anthropic_api_key=None,
+        openrouter_api_key=None,
+        ollama_base_url="",
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "generativelanguage.googleapis.com"
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash",
+                        "supportedGenerationMethods": ["generateContent"],
+                    }
+                ]
+            },
+        )
+
+    catalog = ModelCatalogService(settings=settings, transport=httpx.MockTransport(_handler))
+    engine = create_db_engine(settings.db_path)
+    init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+    try:
+        service = WorkspaceService(engine=engine, settings=settings, model_catalog=catalog)
+        result = service.list_available_models(force_refresh=True)
+        assert [m.id for m in result.models] == ["gemini/gemini-2.5-flash"]
+        assert result.from_cache is False
+        cached = service.list_available_models()
+        assert cached.from_cache is True
+    finally:
+        engine.dispose()
