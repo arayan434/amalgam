@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,7 +20,9 @@ from app.db.models import LanguagePreset
 
 logger = logging.getLogger(__name__)
 
+_engine_lock = threading.Lock()
 _default_engine: Engine | None = None
+_default_db_path: Path | None = None
 
 
 def _configure_sqlite_pragmas(dbapi_connection: Any, busy_timeout_ms: int) -> None:
@@ -30,6 +33,7 @@ def _configure_sqlite_pragmas(dbapi_connection: Any, busy_timeout_ms: int) -> No
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA foreign_keys=ON;")
         cursor.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
+        cursor.execute("PRAGMA temp_store=MEMORY;")
     finally:
         cursor.close()
 
@@ -56,23 +60,46 @@ def create_db_engine(db_path: Path, *, busy_timeout_ms: int = 15_000) -> Engine:
 
 def get_engine(settings: Settings | None = None) -> Engine:
     """Повертає глобальний Engine застосунку (створює ліниво при першому виклику)."""
-    global _default_engine
-    if _default_engine is None:
+    global _default_engine, _default_db_path
+    old_engine: Engine | None = None
+
+    with _engine_lock:
+        if _default_engine is not None:
+            if settings is None:
+                return _default_engine
+            requested_path = settings.db_path.resolve()
+            if _default_db_path == requested_path:
+                return _default_engine
+            old_engine = _default_engine
+            _default_engine = None
+            _default_db_path = None
+
         cfg = settings or get_settings()
         cfg.ensure_directories()
-        _default_engine = create_db_engine(
-            cfg.db_path,
+        resolved_db_path = cfg.db_path.resolve()
+        new_engine = create_db_engine(
+            resolved_db_path,
             busy_timeout_ms=cfg.sqlite_busy_timeout_ms,
         )
-    return _default_engine
+        _default_engine = new_engine
+        _default_db_path = resolved_db_path
+
+    if old_engine is not None:
+        old_engine.dispose()
+
+    return new_engine
 
 
 def reset_default_engine() -> None:
     """Закриває та скидає глобальний Engine (корисно для тестів і коректного завершення)."""
-    global _default_engine
-    if _default_engine is not None:
-        _default_engine.dispose()
+    global _default_engine, _default_db_path
+    with _engine_lock:
+        old_engine = _default_engine
         _default_engine = None
+        _default_db_path = None
+
+    if old_engine is not None:
+        old_engine.dispose()
 
 
 @contextmanager

@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import ast
 import json
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import MagicMock
 
+import pytest
 from pydantic import SecretStr
 
 from app.core.config import Settings
+from app.core.exceptions import (
+    CircuitBreakerError,
+    PipelineError,
+    PresetNotFoundError,
+    SafetyRefusalError,
+)
 from app.db.models import (
     ApiUsageLog,
     ArcSummary,
@@ -24,7 +33,15 @@ from app.db.models import (
     SystemEvent,
 )
 from app.db.session import create_db_engine, get_session, init_db
-from app.services.pipeline import FlagItem, FootnoteItem
+from app.services.batch_manager import BatchJobDTO
+from app.services.pipeline import (
+    FlagItem,
+    FootnoteItem,
+    PipelineRunResult,
+    Stage1Output,
+    Stage2Output,
+    Stage3Output,
+)
 from app.services.workspace_service import (
     WorkspaceService,
     build_aligned_paragraphs,
@@ -473,3 +490,340 @@ def test_theme_persistence_helpers() -> None:
         assert theme.theme_mode_icon("light") == "dark_mode"
     finally:
         theme.set_saved_theme_mode(previous)
+
+
+def test_workspace_shared_subservices_and_gateway_breaker_state(tmp_data_dir: Path) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Breaker Test", language_preset_id=preset_id)
+
+    gateway = service._build_gateway()
+    orchestrator = service._build_orchestrator()
+    supervisor = service._build_supervisor()
+    batch_manager = service._build_batch_manager()
+
+    assert service._build_gateway() is gateway
+    assert service._build_orchestrator() is orchestrator
+    assert service._build_supervisor() is supervisor
+    assert service._build_batch_manager() is batch_manager
+    assert orchestrator._gateway is gateway
+    assert supervisor._gateway is gateway
+    assert any(v is supervisor for v in vars(batch_manager).values())
+
+    gateway.unlock_circuit_breaker = MagicMock(wraps=gateway.unlock_circuit_breaker)  # type: ignore[method-assign]
+    with get_session(service._engine) as session:
+        from app.db.models import Project
+
+        proj = session.get(Project, project.id)
+        assert proj is not None
+        proj.circuit_breaker_tripped = True
+        session.add(proj)
+
+    service.unlock_circuit_breaker(project.id)
+    assert service.get_project_card(project.id).circuit_breaker_tripped is False
+    gateway.unlock_circuit_breaker.assert_called_once_with(project.id)
+
+
+def test_workspace_sql_dashboard_and_chapter_list_many_chapters(tmp_data_dir: Path) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    p1 = service.create_project(title="Великий роман", language_preset_id=preset_id)
+    p2 = service.create_project(title="Порожній проєкт")
+
+    with get_session(service._engine) as session:
+        for idx in range(1, 26):
+            status = ChapterStatus.NEW
+            draft_text = ""
+            final_text = ""
+            if idx <= 10:
+                status = ChapterStatus.EDITED
+                draft_text = f"Чорновик {idx}"
+                final_text = f"Фінал {idx}"
+            elif idx <= 15:
+                status = ChapterStatus.TRANSLATED
+                draft_text = f"Переклад {idx}"
+                final_text = "   \n\t  "
+            elif idx == 16:
+                status = ChapterStatus.ERROR
+            session.add(
+                Chapter(
+                    project_id=p1.id,
+                    chapter_number=idx,
+                    title=f"Глава {idx}",
+                    status=status,
+                    raw_text=f"Текст {idx} " + ("x" * 100),
+                    draft_text=draft_text,
+                    final_text=final_text,
+                    content_hash=f"hash_{idx}",
+                )
+            )
+        session.add(
+            BatchJob(
+                project_id=p1.id,
+                provider="anthropic",
+                external_batch_id="b_active",
+                stage="stage2",
+                status="IN_PROGRESS",
+            )
+        )
+        session.add(
+            BatchJob(
+                project_id=p1.id,
+                provider="anthropic",
+                external_batch_id="b_done",
+                stage="stage2",
+                status="completed",
+            )
+        )
+        session.add(
+            ApiUsageLog(
+                project_id=p1.id,
+                stage="stage2",
+                model_name="sonnet",
+                input_tokens=500,
+                cached_tokens=200,
+                output_tokens=150,
+                cost_usd=0.25,
+            )
+        )
+        session.add(
+            SystemEvent(
+                project_id=p1.id,
+                level=EventLevel.CRITICAL,
+                category="watchdog",
+                message="Alert",
+                is_resolved=False,
+            )
+        )
+
+    cards = {c.id: c for c in service.list_project_cards()}
+    assert cards[p1.id].total_chapters == 25
+    assert cards[p1.id].edited_chapters == 10
+    assert cards[p1.id].translated_chapters == 5
+    assert cards[p1.id].error_chapters == 1
+    assert abs(cards[p1.id].progress_ratio - 0.4) < 1e-9
+    assert cards[p1.id].active_batches == 1
+    assert abs(cards[p1.id].total_cost_usd - 0.25) < 1e-9
+    assert cards[p1.id].unresolved_critical_events == 1
+
+    assert cards[p2.id].total_chapters == 0
+    assert cards[p2.id].preset_name == "Не вказано"
+
+    summaries = service.list_chapters(p1.id)
+    assert len(summaries) == 25
+    assert [s.chapter_number for s in summaries] == list(range(1, 26))
+    assert summaries[0].has_draft is True
+    assert summaries[0].has_final is True
+    assert summaries[10].has_draft is True
+    assert summaries[10].has_final is False  # whitespace-only final_text
+    assert summaries[20].has_draft is False
+    assert summaries[0].char_count == len("Текст 1 " + ("x" * 100))
+
+
+def test_update_project_settings_unset_preserves_and_none_clears_preset(tmp_data_dir: Path) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    card = service.create_project(title="Пресет-тест", language_preset_id=preset_id)
+    assert card.language_preset_id == preset_id
+
+    # Omitting language_preset_id preserves the existing preset
+    updated_title = service.update_project_settings(card.id, title="Нова назва")
+    assert updated_title.title == "Нова назва"
+    assert updated_title.language_preset_id == preset_id
+    assert updated_title.preset_name == "Korean -> Ukrainian"
+
+    # Passing language_preset_id=None explicitly clears the preset
+    cleared = service.update_project_settings(card.id, language_preset_id=None)
+    assert cleared.language_preset_id is None
+    assert cleared.preset_name == "Не вказано"
+
+    with pytest.raises(PresetNotFoundError):
+        service.update_project_settings(card.id, language_preset_id=999999)
+
+
+def test_bulk_confirm_terms_counts_only_newly_confirmed_and_processes_all(
+    tmp_data_dir: Path,
+) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Bulk Confirm", language_preset_id=preset_id)
+
+    t_confirmed = service.create_glossary_term(
+        project.id,
+        original_term="검",
+        translated_term="Меч",
+        status=GlossaryStatus.CONFIRMED,
+    )
+    t_pending_1 = service.create_glossary_term(
+        project.id,
+        original_term="탑",
+        translated_term="Вежа",
+        status=GlossaryStatus.PENDING_REVIEW,
+    )
+    t_pending_2 = service.create_glossary_term(
+        project.id,
+        original_term="마법",
+        translated_term="Магія",
+        status=GlossaryStatus.PENDING_REVIEW,
+    )
+
+    updated = service.bulk_confirm_terms(
+        [t_confirmed.id, t_pending_1.id, t_pending_2.id, t_pending_1.id]
+    )
+    assert updated == 2
+    assert service.bulk_confirm_terms([t_confirmed.id, t_pending_1.id, t_pending_2.id]) == 0
+    assert len(service.list_glossary_terms(project.id, status=GlossaryStatus.CONFIRMED)) == 3
+
+
+def test_render_highlighted_paragraph_html_unicode_boundaries_cyrillic_latin_cjk() -> None:
+    text = "Темна Вежа стояла поруч, а Вежанин мовчав. A cat in catalog. 김현우가 마탑에 갔다."
+    flags = [
+        FlagItem(paragraph_index=0, quote="Вежа", level="warning", explanation="Власна назва"),
+        FlagItem(paragraph_index=0, quote="cat", level="warning", explanation="Латиниця"),
+        FlagItem(paragraph_index=0, quote="김현우", level="critical", explanation="Хангиль"),
+    ]
+
+    rendered = render_highlighted_paragraph_html(text, flags)
+    assert rendered.count("<mark ") == 3
+    assert (
+        '<mark class="amalgam-flag amalgam-flag-warning" title="Власна назва">'
+        '<span class="amalgam-flag-badge" aria-label="Сумнів перекладу">?</span>Вежа</mark>'
+    ) in rendered
+    assert "Вежанин мовчав" in rendered
+    assert (
+        '<mark class="amalgam-flag amalgam-flag-warning" title="Латиниця">'
+        '<span class="amalgam-flag-badge" aria-label="Сумнів перекладу">?</span>cat</mark>'
+    ) in rendered
+    assert "in catalog." in rendered
+    assert (
+        '<mark class="amalgam-flag amalgam-flag-critical" title="Хангиль">'
+        '<span class="amalgam-flag-badge" aria-label="Критичне зауваження">!</span>김현우</mark>가'
+    ) in rendered
+
+
+def test_compute_word_diff_html_disables_autojunk_for_long_repetitive_chapters() -> None:
+    # >200 tokens with repeated word (>1% frequency) where autojunk=True degrades matching
+    repeated = " ".join(["слово"] * 120 + ["зміна"] + ["слово"] * 120)
+    modified = " ".join(["слово"] * 120 + ["правка"] + ["слово"] * 120)
+
+    old_html, new_html = compute_word_diff_html(repeated, modified)
+
+    assert old_html.count("<del ") == 1
+    assert new_html.count("<ins ") == 1
+    assert '<del class="amalgam-diff-del">зміна</del>' in old_html
+    assert '<ins class="amalgam-diff-ins">правка</ins>' in new_html
+
+
+def test_workspace_run_facade_methods_and_batch_submission(tmp_data_dir: Path) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Run Facade", language_preset_id=preset_id)
+    other_project = service.create_project(title="Інший проєкт", language_preset_id=preset_id)
+
+    with get_session(service._engine) as session:
+        c1 = Chapter(
+            project_id=project.id,
+            chapter_number=1,
+            title="Глава 1",
+            raw_text="Raw 1",
+            content_hash="r1",
+        )
+        c2 = Chapter(
+            project_id=project.id,
+            chapter_number=2,
+            title="Глава 2",
+            raw_text="Raw 2",
+            content_hash="r2",
+        )
+        c_other = Chapter(
+            project_id=other_project.id,
+            chapter_number=1,
+            title="Чужа глава",
+            raw_text="Other",
+            content_hash="r3",
+        )
+        session.add(c1)
+        session.add(c2)
+        session.add(c_other)
+        session.flush()
+        assert c1.id is not None and c2.id is not None and c_other.id is not None
+        c1_id, c2_id, c_other_id = c1.id, c2.id, c_other.id
+
+    orch = service._orchestrator
+    orch.run_chapter = MagicMock(  # type: ignore[method-assign]
+        return_value=PipelineRunResult(
+            chapter_id=c1_id,
+            final_status=ChapterStatus.EDITED,
+            paused_for_review=False,
+            flags=[],
+        )
+    )
+    orch.run_stage1 = MagicMock(  # type: ignore[method-assign]
+        return_value=Stage1Output(chapter_summary="Підсумок")
+    )
+    orch.run_stage2 = MagicMock(  # type: ignore[method-assign]
+        return_value=Stage2Output(translation="Переклад")
+    )
+    orch.run_stage3 = MagicMock(  # type: ignore[method-assign]
+        return_value=Stage3Output(edited_text="Редактура")
+    )
+
+    res_full = service.run_chapter_pipeline(c1_id, mode="full", force_overwrite=True)
+    assert res_full.final_status == ChapterStatus.EDITED
+    orch.run_chapter.assert_called_once_with(c1_id, force_overwrite=True)
+
+    res_s1 = service.run_chapter_pipeline(c1_id, mode="stage1")
+    assert res_s1 == PipelineRunResult(
+        chapter_id=c1_id,
+        final_status=ChapterStatus.EXTRACTED,
+        paused_for_review=False,
+        flags=[],
+    )
+    res_s2 = service.run_chapter_pipeline(c1_id, mode="stage2")
+    assert res_s2.final_status == ChapterStatus.TRANSLATED
+    res_s3 = service.run_chapter_pipeline(c1_id, mode="stage3", force_overwrite=True)
+    assert res_s3.final_status == ChapterStatus.EDITED
+    orch.run_stage3.assert_called_once_with(c1_id, force_overwrite=True)
+
+    with pytest.raises(PipelineError):
+        service.run_chapters_pipeline(project.id, [c1_id, c_other_id])
+
+    # Sequential execution stops immediately on CircuitBreakerError or SafetyRefusalError
+    orch.run_chapter = MagicMock(  # type: ignore[method-assign]
+        side_effect=CircuitBreakerError(
+            "Tripped", reason="consecutive_failures", project_id=project.id
+        )
+    )
+    with pytest.raises(CircuitBreakerError):
+        service.run_chapters_pipeline(project.id, [c1_id, c2_id], mode="full")
+    assert orch.run_chapter.call_count == 1
+
+    orch.run_stage2 = MagicMock(  # type: ignore[method-assign]
+        side_effect=[
+            Stage2Output(translation="OK"),
+            SafetyRefusalError("Blocked", finish_reason="safety", model_name="sonnet"),
+        ]
+    )
+    with pytest.raises(SafetyRefusalError):
+        service.run_chapters_pipeline(project.id, [c1_id, c2_id], mode="stage2")
+    assert orch.run_stage2.call_count == 2
+
+    batch_dto = BatchJobDTO(
+        id=1,
+        project_id=project.id,
+        provider="anthropic",
+        external_batch_id="batch_xyz",
+        stage="stage2",
+        chapter_ids=(c1_id, c2_id),
+        status="submitted",
+        created_at=datetime.now(UTC),
+    )
+    service._batch_manager.submit_batch = MagicMock(return_value=batch_dto)  # type: ignore[method-assign]
+    submitted = service.submit_batch_job(
+        project.id,
+        provider="anthropic",
+        stage="stage2",
+        chapter_ids=[c1_id, c2_id],
+    )
+    assert submitted == batch_dto
+    service._batch_manager.submit_batch.assert_called_once_with(
+        project.id,
+        provider="anthropic",
+        stage="stage2",
+        chapter_ids=[c1_id, c2_id],
+    )

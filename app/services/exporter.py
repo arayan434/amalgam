@@ -7,17 +7,20 @@ import html
 import json
 import logging
 import mimetypes
+import os
 import re
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from xml.etree.ElementTree import Element, SubElement, register_namespace, tostring
+from xml.etree.ElementTree import Element, ElementTree, SubElement, register_namespace
 
 from ebooklib import epub
 from sqlalchemy import Engine
 from sqlmodel import col, select
 
-from app.core.config import Settings, get_settings, safe_resolve_path
+from app.core.config import MAX_UPLOAD_SIZE_BYTES, Settings, get_settings, safe_resolve_path
 from app.core.exceptions import ExportError
 from app.db.models import Chapter, LanguagePreset, MediaAsset, Project
 from app.db.session import get_engine, get_session
@@ -31,6 +34,10 @@ XLINK_NS: str = "http://www.w3.org/1999/xlink"
 ITALIC_RE: re.Pattern[str] = re.compile(r"(?<!\*)\*(?!\s)([^*]+?)(?<!\s)\*(?!\*)")
 SCENE_BREAK_RE: re.Pattern[str] = re.compile(r"^(?:\*\s*){3,}$")
 FILENAME_UNSAFE_RE: re.Pattern[str] = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+XML_INVALID_CHARS_RE: re.Pattern[str] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SAFE_EXT_RE: re.Pattern[str] = re.compile(r"^\.[a-z0-9]{1,10}$")
+CHAPTER_LOAD_BATCH_SIZE: int = 50
+MEDIA_READ_CHUNK_SIZE: int = 65536
 
 EXT_TO_MIME: dict[str, str] = {
     ".png": "image/png",
@@ -116,14 +123,14 @@ class ExportResult:
 
 @dataclass(frozen=True, slots=True)
 class _ValidatedMedia:
-    """Перевірений медіа-файл, готовий до вбудовування."""
+    """Перевірений медіа-файл, готовий до обмеженого читання та вбудовування."""
 
     anchor_code: str
     path: Path
     mime_type: str
-    data: bytes
     ext: str
     item_id: str
+    size_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,18 +147,81 @@ class _PreparedChapter:
 class _ExportContext:
     """Повний контекст книги для генерації обраного формату."""
 
-    project: Project
+    project_id: int
+    project_title: str
+    project_author: str
+    project_description: str
     language: str
     cover: _ValidatedMedia | None
     chapters: list[_PreparedChapter]
     media_by_anchor: dict[str, _ValidatedMedia]
     referenced_media: list[_ValidatedMedia]
     total_footnotes: int
+    max_media_bytes: int
 
 
-def _resolve_chapter_text(chapter: Chapter) -> str:
+def _sanitize_xml_text(text: str) -> str:
+    """Видаляє символи керування, заборонені специфікацією XML 1.0."""
+    return XML_INVALID_CHARS_RE.sub("", text)
+
+
+def _sanitize_ext(suffix: str, *, default: str) -> str:
+    """Валідує розширення файлу для безпечного вбудовування в архів або XML."""
+    cleaned = suffix.strip().lower()
+    return cleaned if SAFE_EXT_RE.fullmatch(cleaned) else default
+
+
+def _read_bounded_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    """Читає байти файлу порціями з жорстким обмеженням розміру проти OOM."""
+    file_size = path.stat().st_size
+    if file_size > max_bytes:
+        raise ExportError(
+            f"Розмір файлу {label} ({file_size} байт) перевищує ліміт {max_bytes} байт."
+        )
+
+    chunks: list[bytes] = []
+    total_read = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(MEDIA_READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                raise ExportError(
+                    f"Розмір файлу {label} перевищує ліміт {max_bytes} байт під час читання."
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _atomic_write(output_path: Path, writer: Callable[[Path], None]) -> None:
+    """Записує експорт у тимчасовий файл і атомарно замінює цільовий файл без сміття при помилці."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=output_path.parent,
+            prefix=f".{output_path.stem}.",
+            suffix=f"{output_path.suffix}.tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+        writer(tmp_path)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_chapter_text(
+    *,
+    final_text: str | None,
+    draft_text: str | None,
+    raw_text: str | None,
+) -> str:
     """Обирає текст глави за пріоритетом: final_text -> draft_text -> raw_text."""
-    for candidate in (chapter.final_text, chapter.draft_text, chapter.raw_text):
+    for candidate in (final_text, draft_text, raw_text):
         if candidate is not None and candidate.strip():
             return candidate
     return ""
@@ -222,7 +292,7 @@ def _sanitize_default_filename(title: str, *, project_id: int, fmt: ExportFormat
 def _resolve_output_path(
     target_dir: Path,
     *,
-    project: Project,
+    project_title: str,
     project_id: int,
     fmt: ExportFormat,
     filename: str | None,
@@ -231,7 +301,7 @@ def _resolve_output_path(
     expected_ext = f".{fmt.value}"
     if filename is None:
         candidate_name = _sanitize_default_filename(
-            project.title,
+            project_title,
             project_id=project_id,
             fmt=fmt,
         )
@@ -285,7 +355,7 @@ def _split_block_with_anchors(block: str) -> list[tuple[str, str]]:
 
 def _format_xhtml_inline(text: str) -> str:
     """Екранує HTML/XML-символи та перетворює *курсив* на <em>...</em>."""
-    escaped = html.escape(text, quote=True)
+    escaped = html.escape(_sanitize_xml_text(text), quote=True)
     return ITALIC_RE.sub(r"<em>\1</em>", escaped)
 
 
@@ -320,7 +390,8 @@ def _append_fb2_inline(
     note_id_by_token: dict[str, str] | None = None,
 ) -> None:
     """Додає текст із *курсивом* та посиланнями на примітки до XML-елемента FB2."""
-    if not text:
+    clean_text = _sanitize_xml_text(text)
+    if not clean_text:
         return
 
     token_pattern: re.Pattern[str] | None = None
@@ -337,9 +408,9 @@ def _append_fb2_inline(
         token_pattern = ITALIC_RE
 
     pos = 0
-    for match in token_pattern.finditer(text):
+    for match in token_pattern.finditer(clean_text):
         if match.start() > pos:
-            _append_text_to_xml(parent, text[pos : match.start()])
+            _append_text_to_xml(parent, clean_text[pos : match.start()])
 
         italic_inner = match.group(1)
         if italic_inner is not None:
@@ -360,8 +431,8 @@ def _append_fb2_inline(
 
         pos = match.end()
 
-    if pos < len(text):
-        _append_text_to_xml(parent, text[pos:])
+    if pos < len(clean_text):
+        _append_text_to_xml(parent, clean_text[pos:])
 
 
 def _render_epub_chapter_xhtml(
@@ -370,7 +441,7 @@ def _render_epub_chapter_xhtml(
     media_epub_paths: dict[str, str],
 ) -> bytes:
     """Генерує валідний та XSS-безпечний XHTML-документ глави для EPUB."""
-    safe_title = html.escape(chapter.title, quote=True)
+    safe_title = html.escape(_sanitize_xml_text(chapter.title), quote=True)
     body_parts: list[str] = [f"<h1>{safe_title}</h1>"]
 
     for block in _split_paragraphs(chapter.text):
@@ -389,14 +460,15 @@ def _render_epub_chapter_xhtml(
                 img_path = media_epub_paths.get(value)
                 if img_path is not None:
                     escaped_src = html.escape(img_path, quote=True)
-                    escaped_alt = html.escape(value, quote=True)
+                    escaped_alt = html.escape(_sanitize_xml_text(value), quote=True)
                     body_parts.append(
                         '<figure class="illustration">'
                         f'<img src="{escaped_src}" alt="{escaped_alt}"/>'
                         "</figure>"
                     )
                 else:
-                    body_parts.append(f"<p>{html.escape(f'[Ілюстрація: {value}]', quote=True)}</p>")
+                    placeholder = _sanitize_xml_text(f"[Ілюстрація: {value}]")
+                    body_parts.append(f"<p>{html.escape(placeholder, quote=True)}</p>")
             else:
                 lines = [line.strip() for line in value.splitlines() if line.strip()]
                 if lines:
@@ -407,7 +479,7 @@ def _render_epub_chapter_xhtml(
         items_html: list[str] = []
         for idx, (marker, note_text) in enumerate(chapter.footnotes, start=1):
             fn_id = f"fn-{chapter.chapter_number}-{idx}"
-            safe_marker = html.escape(_bracketed_marker(marker), quote=True)
+            safe_marker = html.escape(_sanitize_xml_text(_bracketed_marker(marker)), quote=True)
             safe_note = _format_xhtml_inline(note_text)
             items_html.append(
                 f'<li id="{fn_id}"><strong>{safe_marker}</strong> {safe_note}</li>'
@@ -432,18 +504,27 @@ def _render_epub_chapter_xhtml(
 def _export_epub(ctx: _ExportContext, output_path: Path) -> None:
     """Збирає та записує EPUB-книгу через ebooklib."""
     book = epub.EpubBook()
-    project_id = ctx.project.id if ctx.project.id is not None else 0
+    project_id = ctx.project_id
+    safe_book_title = _sanitize_xml_text(ctx.project_title.strip()) or f"Проєкт {project_id}"
+    safe_language = _sanitize_xml_text(ctx.language) or "uk"
     book.set_identifier(f"amalgam-project-{project_id}")
-    book.set_title(ctx.project.title.strip() or f"Проєкт {project_id}")
-    book.set_language(ctx.language)
+    book.set_title(safe_book_title)
+    book.set_language(safe_language)
 
-    if ctx.project.author.strip():
-        book.add_author(ctx.project.author.strip())
-    if ctx.project.description.strip():
-        book.add_metadata("DC", "description", ctx.project.description.strip())
+    safe_author = _sanitize_xml_text(ctx.project_author.strip())
+    if safe_author:
+        book.add_author(safe_author)
+    safe_description = _sanitize_xml_text(ctx.project_description.strip())
+    if safe_description:
+        book.add_metadata("DC", "description", safe_description)
 
     if ctx.cover is not None:
-        book.set_cover(f"cover{ctx.cover.ext}", ctx.cover.data)
+        cover_bytes = _read_bounded_bytes(
+            ctx.cover.path,
+            max_bytes=ctx.max_media_bytes,
+            label="обкладинки",
+        )
+        book.set_cover(f"cover{ctx.cover.ext}", cover_bytes)
 
     css_item = epub.EpubItem(
         uid="style_amalgam",
@@ -455,12 +536,17 @@ def _export_epub(ctx: _ExportContext, output_path: Path) -> None:
 
     media_epub_paths: dict[str, str] = {}
     for media in ctx.referenced_media:
+        media_bytes = _read_bounded_bytes(
+            media.path,
+            max_bytes=ctx.max_media_bytes,
+            label=f"ілюстрації '{media.anchor_code}'",
+        )
         epub_img_path = f"images/{media.item_id}{media.ext}"
         img_item = epub.EpubItem(
             uid=media.item_id,
             file_name=epub_img_path,
             media_type=media.mime_type,
-            content=media.data,
+            content=media_bytes,
         )
         book.add_item(img_item)
         media_epub_paths[media.anchor_code] = epub_img_path
@@ -468,9 +554,9 @@ def _export_epub(ctx: _ExportContext, output_path: Path) -> None:
     epub_chapters: list[epub.EpubHtml] = []
     for idx, chapter in enumerate(ctx.chapters, start=1):
         ch_item = epub.EpubHtml(
-            title=chapter.title,
+            title=_sanitize_xml_text(chapter.title),
             file_name=f"chap_{idx:03d}.xhtml",
-            lang=ctx.language,
+            lang=safe_language,
         )
         ch_item.content = _render_epub_chapter_xhtml(
             chapter,
@@ -510,19 +596,22 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
     register_namespace("", FB2_NS)
     register_namespace("l", XLINK_NS)
 
+    safe_book_title = _sanitize_xml_text(ctx.project_title.strip()) or "Без назви"
+    safe_author = _sanitize_xml_text(ctx.project_author)
+    safe_description = _sanitize_xml_text(ctx.project_description)
+    safe_language = _sanitize_xml_text(ctx.language) or "uk"
+
     root = Element(_fb2_tag("FictionBook"))
     description = SubElement(root, _fb2_tag("description"))
     title_info = SubElement(description, _fb2_tag("title-info"))
 
     SubElement(title_info, _fb2_tag("genre")).text = "sf_fantasy"
-    _add_fb2_author(title_info, ctx.project.author)
-    SubElement(title_info, _fb2_tag("book-title")).text = (
-        ctx.project.title.strip() or "Без назви"
-    )
+    _add_fb2_author(title_info, safe_author)
+    SubElement(title_info, _fb2_tag("book-title")).text = safe_book_title
 
-    if ctx.project.description.strip():
+    if safe_description.strip():
         annotation = SubElement(title_info, _fb2_tag("annotation"))
-        for line in _split_paragraphs(ctx.project.description):
+        for line in _split_paragraphs(safe_description):
             p_elem = SubElement(annotation, _fb2_tag("p"))
             _append_fb2_inline(p_elem, line)
 
@@ -534,30 +623,29 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
             {f"{{{XLINK_NS}}}href": "#cover"},
         )
 
-    SubElement(title_info, _fb2_tag("lang")).text = ctx.language
+    SubElement(title_info, _fb2_tag("lang")).text = safe_language
 
     doc_info = SubElement(description, _fb2_tag("document-info"))
     SubElement(doc_info, _fb2_tag("program-used")).text = "Amalgam Novel Translator"
 
     main_body = SubElement(root, _fb2_tag("body"))
     book_title_elem = SubElement(main_body, _fb2_tag("title"))
-    SubElement(book_title_elem, _fb2_tag("p")).text = (
-        ctx.project.title.strip() or "Без назви"
-    )
+    SubElement(book_title_elem, _fb2_tag("p")).text = safe_book_title
 
     notes_entries: list[tuple[str, str, str]] = []
 
     for chapter in ctx.chapters:
         section = SubElement(main_body, _fb2_tag("section"))
         sec_title = SubElement(section, _fb2_tag("title"))
-        SubElement(sec_title, _fb2_tag("p")).text = chapter.title
+        SubElement(sec_title, _fb2_tag("p")).text = _sanitize_xml_text(chapter.title)
 
         note_id_by_token: dict[str, str] = {}
         for fn_idx, (marker, note_text) in enumerate(chapter.footnotes, start=1):
             note_id = f"note_{chapter.chapter_number}_{fn_idx}"
-            token = _bracketed_marker(marker)
+            token = _sanitize_xml_text(_bracketed_marker(marker))
+            clean_note = _sanitize_xml_text(note_text)
             note_id_by_token[token] = note_id
-            notes_entries.append((note_id, token, note_text))
+            notes_entries.append((note_id, token, clean_note))
 
         for block in _split_paragraphs(chapter.text):
             if _is_scene_break(block):
@@ -588,7 +676,7 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
                         )
                     else:
                         p_elem = SubElement(section, _fb2_tag("p"))
-                        p_elem.text = f"[Ілюстрація: {value}]"
+                        p_elem.text = _sanitize_xml_text(f"[Ілюстрація: {value}]")
                 else:
                     for line in value.splitlines():
                         stripped_line = line.strip()
@@ -610,96 +698,127 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
             _append_fb2_inline(note_p, note_text)
 
     if ctx.cover is not None:
+        cover_bytes = _read_bounded_bytes(
+            ctx.cover.path,
+            max_bytes=ctx.max_media_bytes,
+            label="обкладинки",
+        )
         cover_bin = SubElement(
             root,
             _fb2_tag("binary"),
             {"id": "cover", "content-type": ctx.cover.mime_type},
         )
-        cover_bin.text = base64.b64encode(ctx.cover.data).decode("ascii")
+        cover_bin.text = base64.b64encode(cover_bytes).decode("ascii")
 
     for media in ctx.referenced_media:
+        media_bytes = _read_bounded_bytes(
+            media.path,
+            max_bytes=ctx.max_media_bytes,
+            label=f"ілюстрації '{media.anchor_code}'",
+        )
         bin_elem = SubElement(
             root,
             _fb2_tag("binary"),
             {"id": media.item_id, "content-type": media.mime_type},
         )
-        bin_elem.text = base64.b64encode(media.data).decode("ascii")
+        bin_elem.text = base64.b64encode(media_bytes).decode("ascii")
 
-    xml_bytes = tostring(root, encoding="utf-8", xml_declaration=True)
-    output_path.write_bytes(xml_bytes)
+    with output_path.open("wb") as handle:
+        ElementTree(root).write(handle, encoding="utf-8", xml_declaration=True)
 
 
 def _export_markdown(ctx: _ExportContext, output_path: Path) -> None:
-    """Формує та записує книгу у форматі Markdown (.md)."""
-    lines: list[str] = [f"# {ctx.project.title.strip() or 'Без назви'}"]
-    if ctx.project.author.strip():
-        lines.append(f"**Автор:** {ctx.project.author.strip()}")
-    if ctx.project.description.strip():
-        lines.append(ctx.project.description.strip())
+    """Формує та потоково записує книгу у форматі Markdown (.md)."""
 
     def _replace_anchor_md(match: re.Match[str]) -> str:
         anchor = match.group(0)
         media = ctx.media_by_anchor.get(anchor)
-        target = media.path.name if media is not None else anchor
-        return f"![Ілюстрація]({target})"
+        if media is None:
+            return f"[Ілюстрація: {anchor}]"
+        return f"![Ілюстрація]({media.path.name})"
 
-    for chapter in ctx.chapters:
-        lines.append(f"## {chapter.title}")
-        for block in _split_paragraphs(chapter.text):
-            if _is_scene_break(block):
-                lines.append("***")
-                continue
+    with output_path.open("w", encoding="utf-8") as handle:
+        first_chunk = True
 
-            if _is_system_window(block):
-                quoted_lines = [
-                    f"> {line.strip()}"
-                    for line in block.splitlines()
-                    if line.strip()
-                ]
-                lines.append("\n".join(quoted_lines))
-                continue
+        def _write_chunk(chunk: str) -> None:
+            nonlocal first_chunk
+            if not first_chunk:
+                handle.write("\n\n")
+            handle.write(chunk)
+            first_chunk = False
 
-            restored = IMG_ANCHOR_RE.sub(_replace_anchor_md, block)
-            lines.append(restored)
+        _write_chunk(f"# {ctx.project_title.strip() or 'Без назви'}")
+        if ctx.project_author.strip():
+            _write_chunk(f"**Автор:** {ctx.project_author.strip()}")
+        if ctx.project_description.strip():
+            _write_chunk(ctx.project_description.strip())
 
-        if chapter.footnotes:
-            fn_lines = ["### Примітки перекладача"]
-            for marker, note_text in chapter.footnotes:
-                fn_lines.append(f"- **{_bracketed_marker(marker)}** {note_text}")
-            lines.append("\n".join(fn_lines))
+        for chapter in ctx.chapters:
+            _write_chunk(f"## {chapter.title}")
+            for block in _split_paragraphs(chapter.text):
+                if _is_scene_break(block):
+                    _write_chunk("***")
+                    continue
 
-    output_path.write_text("\n\n".join(lines) + "\n", encoding="utf-8")
+                if _is_system_window(block):
+                    quoted_lines = [
+                        f"> {line.strip()}"
+                        for line in block.splitlines()
+                        if line.strip()
+                    ]
+                    _write_chunk("\n".join(quoted_lines))
+                    continue
+
+                _write_chunk(IMG_ANCHOR_RE.sub(_replace_anchor_md, block))
+
+            if chapter.footnotes:
+                fn_lines = ["### Примітки перекладача"]
+                for marker, note_text in chapter.footnotes:
+                    fn_lines.append(f"- **{_bracketed_marker(marker)}** {note_text}")
+                _write_chunk("\n".join(fn_lines))
+
+        handle.write("\n")
 
 
 def _export_txt(ctx: _ExportContext, output_path: Path) -> None:
-    """Формує та записує книгу у форматі чистого тексту (.txt)."""
-    book_title = ctx.project.title.strip() or "Без назви"
-    lines: list[str] = [f"{book_title}\n{'=' * len(book_title)}"]
-    if ctx.project.author.strip():
-        lines.append(f"Автор: {ctx.project.author.strip()}")
-    if ctx.project.description.strip():
-        lines.append(ctx.project.description.strip())
+    """Формує та потоково записує книгу у форматі чистого тексту (.txt)."""
+    book_title = ctx.project_title.strip() or "Без назви"
+    with output_path.open("w", encoding="utf-8") as handle:
+        first_chunk = True
 
-    for chapter in ctx.chapters:
-        lines.append(f"{chapter.title}\n{'-' * len(chapter.title)}")
-        for block in _split_paragraphs(chapter.text):
-            if _is_scene_break(block):
-                lines.append("***")
-                continue
+        def _write_chunk(chunk: str) -> None:
+            nonlocal first_chunk
+            if not first_chunk:
+                handle.write("\n\n")
+            handle.write(chunk)
+            first_chunk = False
 
-            restored = IMG_ANCHOR_RE.sub(
-                lambda m: f"[Ілюстрація: {m.group(0)}]",
-                block,
-            )
-            lines.append(restored)
+        _write_chunk(f"{book_title}\n{'=' * len(book_title)}")
+        if ctx.project_author.strip():
+            _write_chunk(f"Автор: {ctx.project_author.strip()}")
+        if ctx.project_description.strip():
+            _write_chunk(ctx.project_description.strip())
 
-        if chapter.footnotes:
-            fn_lines = ["Примітки перекладача:"]
-            for marker, note_text in chapter.footnotes:
-                fn_lines.append(f"{_bracketed_marker(marker)} {note_text}")
-            lines.append("\n".join(fn_lines))
+        for chapter in ctx.chapters:
+            _write_chunk(f"{chapter.title}\n{'-' * len(chapter.title)}")
+            for block in _split_paragraphs(chapter.text):
+                if _is_scene_break(block):
+                    _write_chunk("***")
+                    continue
 
-    output_path.write_text("\n\n".join(lines) + "\n", encoding="utf-8")
+                restored = IMG_ANCHOR_RE.sub(
+                    lambda m: f"[Ілюстрація: {m.group(0)}]",
+                    block,
+                )
+                _write_chunk(restored)
+
+            if chapter.footnotes:
+                fn_lines = ["Примітки перекладача:"]
+                for marker, note_text in chapter.footnotes:
+                    fn_lines.append(f"{_bracketed_marker(marker)} {note_text}")
+                _write_chunk("\n".join(fn_lines))
+
+        handle.write("\n")
 
 
 class BookExporter:
@@ -728,11 +847,11 @@ class BookExporter:
         target_dir = (
             Path(output_dir).resolve()
             if output_dir is not None
-            else (self._settings.resolved_data_dir / "exports").resolve()
+            else safe_resolve_path(self._settings.resolved_data_dir, "exports")
         )
         output_path = _resolve_output_path(
             target_dir,
-            project=context.project,
+            project_title=context.project_title,
             project_id=project_id,
             fmt=fmt,
             filename=filename,
@@ -741,13 +860,13 @@ class BookExporter:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         if fmt == ExportFormat.EPUB:
-            _export_epub(context, output_path)
+            _atomic_write(output_path, lambda tmp: _export_epub(context, tmp))
         elif fmt == ExportFormat.FB2:
-            _export_fb2(context, output_path)
+            _atomic_write(output_path, lambda tmp: _export_fb2(context, tmp))
         elif fmt == ExportFormat.MD:
-            _export_markdown(context, output_path)
+            _atomic_write(output_path, lambda tmp: _export_markdown(context, tmp))
         elif fmt == ExportFormat.TXT:
-            _export_txt(context, output_path)
+            _atomic_write(output_path, lambda tmp: _export_txt(context, tmp))
         else:
             raise ExportError(f"Непідтримуваний формат експорту: {fmt}")
 
@@ -760,11 +879,19 @@ class BookExporter:
         )
 
     def _load_export_context(self, project_id: int) -> _ExportContext:
-        """Завантажує проєкт, глави та валідовані медіа-ресурси з БД."""
+        """Завантажує проєкт, глави порціями та валідовані медіа-ресурси з БД."""
+        max_media_bytes = self._settings.max_upload_size_bytes or MAX_UPLOAD_SIZE_BYTES
+        data_root = self._settings.resolved_data_dir
+
         with get_session(self._engine) as session:
             project = session.get(Project, project_id)
             if project is None:
                 raise ExportError(f"Проєкт id={project_id} не знайдено.")
+
+            project_title = project.title
+            project_author = project.author
+            project_description = project.description
+            cover_path_raw = project.cover_path
 
             language = "uk"
             if project.language_preset_id is not None:
@@ -772,94 +899,133 @@ class BookExporter:
                 if preset is not None and preset.target_lang.strip():
                     language = preset.target_lang.strip()
 
-            db_chapters = list(
-                session.exec(
-                    select(Chapter)
-                    .where(Chapter.project_id == project_id)
-                    .order_by(col(Chapter.chapter_number).asc())
-                ).all()
-            )
-            if not db_chapters:
-                raise ExportError(f"Проєкт id={project_id} не містить жодної глави для експорту.")
-
             db_assets = list(
                 session.exec(
                     select(MediaAsset).where(MediaAsset.project_id == project_id)
                 ).all()
             )
 
-        data_root = self._settings.resolved_data_dir
+            cover: _ValidatedMedia | None = None
+            if cover_path_raw and cover_path_raw.strip():
+                resolved_cover = safe_resolve_path(data_root, cover_path_raw)
+                if not resolved_cover.exists() or not resolved_cover.is_file():
+                    logger.warning(
+                        "Файл обкладинки '%s' у проєкті id=%d не знайдено на диску; "
+                        "експорт продовжено без обкладинки.",
+                        cover_path_raw,
+                        project_id,
+                    )
+                else:
+                    cover_size = resolved_cover.stat().st_size
+                    if cover_size > max_media_bytes:
+                        raise ExportError(
+                            f"Розмір файлу обкладинки ({cover_size} байт) перевищує ліміт "
+                            f"{max_media_bytes} байт."
+                        )
+                    cover = _ValidatedMedia(
+                        anchor_code="cover",
+                        path=resolved_cover,
+                        mime_type=_guess_mime_type(resolved_cover),
+                        ext=_sanitize_ext(resolved_cover.suffix, default=".jpg"),
+                        item_id="cover",
+                        size_bytes=cover_size,
+                    )
 
-        cover: _ValidatedMedia | None = None
-        if project.cover_path and project.cover_path.strip():
-            resolved_cover = safe_resolve_path(data_root, project.cover_path)
-            if not resolved_cover.exists() or not resolved_cover.is_file():
-                raise ExportError(
-                    f"Файл обкладинки '{project.cover_path}' не знайдено на диску."
+            media_by_anchor: dict[str, _ValidatedMedia] = {}
+            for idx, asset in enumerate(db_assets, start=1):
+                resolved_media = safe_resolve_path(data_root, asset.file_path)
+                if not resolved_media.exists() or not resolved_media.is_file():
+                    logger.warning(
+                        "Файл ілюстрації '%s' (якір %s) у проєкті id=%d не знайдено на диску; "
+                        "буде збережено текстовий заповнювач.",
+                        asset.file_path,
+                        asset.anchor_code,
+                        project_id,
+                    )
+                    continue
+                if asset.anchor_code in media_by_anchor:
+                    logger.warning(
+                        "Дублікат медіа-якоря '%s' у проєкті id=%d; збережено перший запис.",
+                        asset.anchor_code,
+                        project_id,
+                    )
+                    continue
+                media_size = resolved_media.stat().st_size
+                if media_size > max_media_bytes:
+                    raise ExportError(
+                        f"Розмір файлу ілюстрації '{asset.file_path}' ({media_size} байт) "
+                        f"перевищує ліміт {max_media_bytes} байт."
+                    )
+                media_by_anchor[asset.anchor_code] = _ValidatedMedia(
+                    anchor_code=asset.anchor_code,
+                    path=resolved_media,
+                    mime_type=_guess_mime_type(resolved_media, asset.mime_type),
+                    ext=_sanitize_ext(resolved_media.suffix, default=".png"),
+                    item_id=f"img_{idx:03d}",
+                    size_bytes=media_size,
                 )
-            cover = _ValidatedMedia(
-                anchor_code="cover",
-                path=resolved_cover,
-                mime_type=_guess_mime_type(resolved_cover),
-                data=resolved_cover.read_bytes(),
-                ext=resolved_cover.suffix.lower() or ".jpg",
-                item_id="cover",
-            )
 
-        media_by_anchor: dict[str, _ValidatedMedia] = {}
-        for idx, asset in enumerate(db_assets, start=1):
-            resolved_media = safe_resolve_path(data_root, asset.file_path)
-            if not resolved_media.exists() or not resolved_media.is_file():
-                raise ExportError(
-                    f"Файл ілюстрації '{asset.file_path}' (якір {asset.anchor_code}) "
-                    "не знайдено на диску."
+            prepared_chapters: list[_PreparedChapter] = []
+            referenced_anchors: dict[str, _ValidatedMedia] = {}
+            total_footnotes = 0
+            offset = 0
+
+            while True:
+                batch_stmt = (
+                    select(Chapter)
+                    .where(Chapter.project_id == project_id)
+                    .order_by(col(Chapter.chapter_number).asc(), col(Chapter.id).asc())
+                    .offset(offset)
+                    .limit(CHAPTER_LOAD_BATCH_SIZE)
                 )
-            if asset.anchor_code in media_by_anchor:
-                logger.warning(
-                    "Дублікат медіа-якоря '%s' у проєкті id=%d; збережено перший запис.",
-                    asset.anchor_code,
-                    project_id,
-                )
-                continue
-            ext = resolved_media.suffix.lower() or ".png"
-            media_by_anchor[asset.anchor_code] = _ValidatedMedia(
-                anchor_code=asset.anchor_code,
-                path=resolved_media,
-                mime_type=_guess_mime_type(resolved_media, asset.mime_type),
-                data=resolved_media.read_bytes(),
-                ext=ext,
-                item_id=f"img_{idx:03d}",
-            )
+                rows = session.exec(batch_stmt).all()
+                if not rows:
+                    break
 
-        prepared_chapters: list[_PreparedChapter] = []
-        referenced_anchors: dict[str, _ValidatedMedia] = {}
-        total_footnotes = 0
+                for ch in rows:
+                    text = _resolve_chapter_text(
+                        final_text=ch.final_text,
+                        draft_text=ch.draft_text,
+                        raw_text=ch.raw_text,
+                    )
+                    footnotes = _parse_footnotes(
+                        ch.footnotes_json,
+                        chapter_number=ch.chapter_number,
+                    )
+                    total_footnotes += len(footnotes)
 
-        for ch in db_chapters:
-            text = _resolve_chapter_text(ch)
-            footnotes = _parse_footnotes(ch.footnotes_json, chapter_number=ch.chapter_number)
-            total_footnotes += len(footnotes)
+                    for match in IMG_ANCHOR_RE.finditer(text):
+                        anchor = match.group(0)
+                        if anchor in media_by_anchor and anchor not in referenced_anchors:
+                            referenced_anchors[anchor] = media_by_anchor[anchor]
 
-            for match in IMG_ANCHOR_RE.finditer(text):
-                anchor = match.group(0)
-                if anchor in media_by_anchor and anchor not in referenced_anchors:
-                    referenced_anchors[anchor] = media_by_anchor[anchor]
+                    prepared_chapters.append(
+                        _PreparedChapter(
+                            chapter_number=ch.chapter_number,
+                            title=ch.title.strip() or f"Глава {ch.chapter_number}",
+                            text=text,
+                            footnotes=footnotes,
+                        )
+                    )
+                    session.expunge(ch)
 
-            prepared_chapters.append(
-                _PreparedChapter(
-                    chapter_number=ch.chapter_number,
-                    title=ch.title.strip() or f"Глава {ch.chapter_number}",
-                    text=text,
-                    footnotes=footnotes,
-                )
-            )
+                if len(rows) < CHAPTER_LOAD_BATCH_SIZE:
+                    break
+                offset += CHAPTER_LOAD_BATCH_SIZE
+
+        if not prepared_chapters:
+            raise ExportError(f"Проєкт id={project_id} не містить жодної глави для експорту.")
 
         return _ExportContext(
-            project=project,
+            project_id=project_id,
+            project_title=project_title,
+            project_author=project_author,
+            project_description=project_description,
             language=language,
             cover=cover,
             chapters=prepared_chapters,
             media_by_anchor=media_by_anchor,
             referenced_media=list(referenced_anchors.values()),
             total_footnotes=total_footnotes,
+            max_media_bytes=max_media_bytes,
         )

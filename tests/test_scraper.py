@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import socket
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -263,3 +265,158 @@ def test_parse_supports_scrape_request_single_url_and_custom_pattern(tmp_data_di
     # Непідтримуваний тип джерела
     with pytest.raises(ScraperError):
         scraper.parse(12345)
+
+
+@pytest.mark.parametrize(
+    "rebound_ip",
+    [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "::1",
+    ],
+)
+def test_dns_rebinding_returning_private_ip_is_blocked(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rebound_ip: str,
+) -> None:
+    def fake_getaddrinfo(
+        host: str,
+        _port: object,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[tuple[object, object, int, str, tuple[str, int]]]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (rebound_ip, 0)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with pytest.raises(ScraperError, match="SSRF"):
+        validate_scrape_url("https://rebind.example.com/ch1")
+
+    called = False
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, text="<article><p>Should never fetch</p></article>")
+
+    scraper = WebScraper(
+        settings=Settings(data_dir=tmp_data_dir),
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(ScraperError, match="SSRF"):
+        scraper.fetch_html("https://rebind.example.com/ch1")
+    assert called is False
+
+    # Коли DNS недоступний (gaierror), офлайн-тести з MockTransport продовжують працювати
+    def offline_getaddrinfo(*_args: object, **_kwargs: object) -> list[object]:
+        raise socket.gaierror("DNS unavailable")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline_getaddrinfo)
+    assert validate_scrape_url("https://novel.example.com/ch1") == "https://novel.example.com/ch1"
+
+
+def test_manual_redirect_chain_and_loop_limit(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def public_or_rebind_getaddrinfo(
+        host: str,
+        _port: object,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[tuple[object, object, int, str, tuple[str, int]]]:
+        if host == "rebind.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", public_or_rebind_getaddrinfo)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/hop0":
+            return httpx.Response(301, headers={"Location": "/hop1"})
+        if path == "/hop1":
+            return httpx.Response(302, headers={"Location": "hop2"})
+        if path == "/hop2":
+            return httpx.Response(303, headers={"Location": "https://cdn.example.org/hop3"})
+        if path == "/hop3":
+            return httpx.Response(307, headers={"Location": "/hop4"})
+        if path == "/hop4":
+            return httpx.Response(308, headers={"Location": "/final"})
+        if path == "/final":
+            return httpx.Response(200, text="<article><p>Успіх після 5 хопів.</p></article>")
+        if path == "/too-many-start":
+            return httpx.Response(302, headers={"Location": "/too-many-1"})
+        if path.startswith("/too-many-"):
+            step = int(path.removeprefix("/too-many-"))
+            return httpx.Response(302, headers={"Location": f"/too-many-{step + 1}"})
+        if path == "/no-location":
+            return httpx.Response(302)
+        if path == "/to-rebind":
+            return httpx.Response(302, headers={"Location": "https://rebind.example.com/secret"})
+        if request.url.host == "rebind.example.com":
+            raise AssertionError("HTTP request should not be sent to DNS-rebound host")
+        return httpx.Response(404, text="Not found")
+
+    scraper = WebScraper(
+        settings=Settings(data_dir=tmp_data_dir),
+        transport=httpx.MockTransport(handler),
+    )
+
+    # Рівно 5 редиректів (301/302/303/307/308, включно з відносними Location) дозволено
+    html_text = scraper.fetch_html("https://novel.example.com/hop0")
+    assert "Успіх після 5 хопів." in html_text
+
+    # Більше 5 редиректів заблоковано
+    with pytest.raises(ScraperError, match="перенаправлень"):
+        scraper.fetch_html("https://novel.example.com/too-many-start")
+
+    # Редирект без Location заблоковано
+    with pytest.raises(ScraperError, match="Location"):
+        scraper.fetch_html("https://novel.example.com/no-location")
+
+    # Редирект на домен, що розв'язується у приватний IP, заблоковано до запиту
+    with pytest.raises(ScraperError, match="SSRF"):
+        scraper.fetch_html("https://novel.example.com/to-rebind")
+
+
+def test_streaming_size_cap_aborts_before_oom(tmp_data_dir: Path) -> None:
+    chunks_yielded = 0
+
+    class HugeStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"X" * 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/huge-stream":
+            return httpx.Response(200, stream=HugeStream())
+        if request.url.path == "/huge-header":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": "999999999"},
+                stream=HugeStream(),
+            )
+        return httpx.Response(200, text="<article><p>Small</p></article>")
+
+    scraper = WebScraper(
+        settings=Settings(data_dir=tmp_data_dir),
+        transport=httpx.MockTransport(handler),
+        max_bytes=2048,
+    )
+
+    with pytest.raises(ScraperError, match="ліміт"):
+        scraper.fetch_html("https://novel.example.com/huge-stream")
+    assert chunks_yielded <= 3
+
+    chunks_yielded = 0
+    with pytest.raises(ScraperError, match="ліміт"):
+        scraper.fetch_html("https://novel.example.com/huge-header")
+    assert chunks_yielded == 0

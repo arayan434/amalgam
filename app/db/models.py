@@ -101,6 +101,7 @@ class Chapter(SQLModel, table=True):
 
     __tablename__ = "chapters"
     __table_args__ = (
+        UniqueConstraint("project_id", "chapter_number", name="uq_chapters_project_number"),
         Index("ix_chapters_project_number", "project_id", "chapter_number"),
         Index("ix_chapters_project_hash", "project_id", "content_hash"),
     )
@@ -145,6 +146,7 @@ class MediaAsset(SQLModel, table=True):
 
     __tablename__ = "media_assets"
     __table_args__ = (
+        UniqueConstraint("project_id", "anchor_code", name="uq_media_assets_project_anchor"),
         Index("ix_media_project_anchor", "project_id", "anchor_code"),
     )
 
