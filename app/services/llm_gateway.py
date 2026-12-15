@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import json
 import logging
+import os
 import random
 import re
 import threading
@@ -10,11 +14,12 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
-import litellm
 from sqlalchemy import Engine, func
-from sqlmodel import select
+from sqlmodel import col, select
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
@@ -34,11 +39,104 @@ from app.db.session import get_engine, get_session
 
 logger = logging.getLogger(__name__)
 
-SAFETY_FINISH_REASONS: frozenset[str] = frozenset({"content_filter", "safety", "refusal"})
+SAFETY_FINISH_REASONS: frozenset[str] = frozenset(
+    {"content_filter", "safety", "refusal", "content_policy_violation"}
+)
 MIN_OUTPUT_TOKENS_FOR_RATIO_CHECK: int = 200
 NGRAM_SIZE: int = 8
+CJK_NGRAM_SIZE: int = 12
+NON_RETRYABLE_ERROR_NAMES: frozenset[str] = frozenset(
+    {
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "BadRequestError",
+        "NotFoundError",
+        "UnprocessableEntityError",
+        "ContextWindowExceededError",
+        "InvalidRequestError",
+    }
+)
+RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 409, 429})
+_BUDGET_RESET_RE = re.compile(r"reset_after_log_id=(\d+)")
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
+    re.compile(r"sk-[0-9A-Za-z_-]{10,}"),
+    re.compile(r"(?i)(api[_-]?key|token|authorization)\s*[=:]\s*\S+"),
+)
 
 CompletionCallable = Callable[..., Any]
+
+
+def _load_litellm() -> Any:
+    """Ліниво завантажує litellm із вимкненим мережевим оновленням карти цін."""
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    return importlib.import_module("litellm")
+
+
+@lru_cache(maxsize=1)
+def _load_local_model_cost_map() -> dict[str, dict[str, Any]]:
+    """Зчитує вбудовану карту тарифів LiteLLM напряму з JSON без імпорту litellm."""
+    try:
+        spec = importlib.util.find_spec("litellm")
+    except (ImportError, ValueError):
+        return {}
+    if spec is None or not spec.origin:
+        return {}
+
+    pkg_dir = Path(spec.origin).parent
+    for filename in (
+        "model_prices_and_context_window_backup.json",
+        "model_prices_and_context_window.json",
+    ):
+        candidate = pkg_dir / filename
+        if not candidate.is_file():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            return {
+                str(key): value
+                for key, value in raw.items()
+                if isinstance(value, dict)
+            }
+    return {}
+
+
+def _lookup_model_pricing(
+    cost_map: dict[str, dict[str, Any]],
+    model: str,
+) -> dict[str, Any] | None:
+    """Шукає запис тарифу за точною назвою, без префікса провайдера та в lowercase."""
+    candidates: list[str] = []
+    stripped = model.strip()
+    if stripped:
+        candidates.append(stripped)
+        if "/" in stripped:
+            candidates.append(stripped.split("/", 1)[1])
+    for candidate in list(candidates):
+        lowered = candidate.lower()
+        if lowered not in candidates:
+            candidates.append(lowered)
+
+    for key in candidates:
+        entry = cost_map.get(key)
+        if entry is not None:
+            return entry
+    return None
+
+
+def _redact_sensitive_text(text: str, *secrets: str | None) -> str:
+    """Приховує API-ключі та чутливі токени у повідомленнях про помилки."""
+    sanitized = text
+    for secret in secrets:
+        if secret:
+            sanitized = sanitized.replace(secret, "[REDACTED]")
+    for pattern in _SECRET_PATTERNS:
+        sanitized = pattern.sub("[REDACTED]", sanitized)
+    return sanitized
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,23 +152,44 @@ class LLMResponse:
     cost_usd: float
 
 
+def _has_repeated_chunks(sequence: str | list[str], window: int, max_repeats: int) -> bool:
+    """Повертає True, якщо будь-яка підпослідовність довжини window трапляється >= max_repeats."""
+    if len(sequence) < window * max_repeats:
+        return False
+
+    counts: Counter[Any] = Counter()
+    for idx in range(len(sequence) - window + 1):
+        gram = tuple(sequence[idx : idx + window]) if isinstance(sequence, list) else sequence[
+            idx : idx + window
+        ]
+        counts[gram] += 1
+        if counts[gram] >= max_repeats:
+            return True
+    return False
+
+
 def has_ngram_repetition_loop(
     text: str,
     *,
     ngram_size: int = NGRAM_SIZE,
     max_repeats: int = 6,
 ) -> bool:
-    """Перевіряє текст на петлю генерації (аномальні повтори n-грам)."""
-    tokens = re.findall(r"\S+", text.lower())
-    if len(tokens) < ngram_size * max_repeats:
+    """Перевіряє текст (слівний або безпробільний CJK) на петлю генерації."""
+    if max_repeats <= 1 or not text:
         return False
 
-    counts: Counter[tuple[str, ...]] = Counter()
-    for idx in range(len(tokens) - ngram_size + 1):
-        gram = tuple(tokens[idx : idx + ngram_size])
-        counts[gram] += 1
-        if counts[gram] >= max_repeats:
-            return True
+    tokens = re.findall(r"\S+", text.lower())
+    if _has_repeated_chunks(tokens, ngram_size, max_repeats):
+        return True
+
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return False
+
+    cjk_count = len(_CJK_CHAR_RE.findall(compact))
+    if cjk_count >= 24 or (cjk_count / len(compact)) >= 0.25:
+        char_window = max(10, ngram_size + 4) if ngram_size != NGRAM_SIZE else CJK_NGRAM_SIZE
+        return _has_repeated_chunks(compact, char_window, max_repeats)
     return False
 
 
@@ -98,7 +217,7 @@ def _extract_usage_metrics(response: Any) -> tuple[int, int, int]:
 
 
 def _extract_choice_content_and_reason(response: Any) -> tuple[str, str]:
-    """Витягує текст відповіді та finish_reason із першого choice."""
+    """Витягує текст відповіді та нормалізований finish_reason із першого choice."""
     choices = _read_attr(response, "choices")
     if not choices:
         raise LLMProviderError("Провайдер LLM повернув порожній список choices.")
@@ -107,17 +226,49 @@ def _extract_choice_content_and_reason(response: Any) -> tuple[str, str]:
     finish_reason = str(_read_attr(first_choice, "finish_reason", "stop") or "stop")
     message = _read_attr(first_choice, "message")
     raw_content = _read_attr(message, "content", "")
+    refusal = _read_attr(message, "refusal")
+    if (
+        isinstance(refusal, str)
+        and refusal.strip()
+        and finish_reason.strip().lower() not in SAFETY_FINISH_REASONS
+    ):
+        finish_reason = "refusal"
+
     content = raw_content if isinstance(raw_content, str) else ""
     return content, finish_reason
 
 
 def _compute_cost_usd(response: Any) -> float:
-    """Обчислює вартість запиту через LiteLLM; для невідомих/локальних моделей повертає 0.0."""
+    """Обчислює вартість запиту через LiteLLM; для невідомих/тестових відповідей повертає 0.0."""
+    if isinstance(response, dict) and "model" not in response:
+        return 0.0
     try:
+        litellm = _load_litellm()
         cost = litellm.completion_cost(completion_response=response)
         return max(0.0, float(cost))
     except Exception:
         return 0.0
+
+
+def _is_safety_exception(exc: Exception) -> bool:
+    """Визначає, чи є виняток провайдера відмовою фільтра безпеки."""
+    name = type(exc).__name__.lower()
+    if "contentpolicy" in name or "safety" in name:
+        return True
+    detail = str(exc).lower()
+    return "content_policy" in detail or "safety_block" in detail
+
+
+def _is_non_retryable_error(exc: Exception) -> bool:
+    """Повертає True для фатальних клієнтських помилок 4xx, де ретраї шкідливі."""
+    if type(exc).__name__ in NON_RETRYABLE_ERROR_NAMES:
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return (
+        isinstance(status_code, int)
+        and 400 <= status_code < 500
+        and status_code not in RETRYABLE_HTTP_STATUS_CODES
+    )
 
 
 class LLMGateway:
@@ -133,10 +284,67 @@ class LLMGateway:
     ) -> None:
         self._settings = settings or get_settings()
         self._engine = engine or get_engine(self._settings)
-        self._completion_fn = completion_fn or litellm.completion
+        self._completion_fn: CompletionCallable | None = completion_fn
         self._sleep_fn = sleep_fn
         self._lock = threading.Lock()
         self._consecutive_failures: dict[int, int] = {}
+
+    @staticmethod
+    def estimate_cost_usd(
+        model: str,
+        input_tokens: int,
+        cached_tokens: int,
+        output_tokens: int,
+        *,
+        is_batch: bool = False,
+    ) -> float:
+        """Оцінює вартість виклику або batch-операції за лічильниками токенів."""
+        prompt_tokens = max(0, int(input_tokens))
+        cached = max(0, min(prompt_tokens, int(cached_tokens)))
+        completion_tokens = max(0, int(output_tokens))
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return 0.0
+
+        cost_map = _load_local_model_cost_map()
+        if cost_map:
+            entry = _lookup_model_pricing(cost_map, model)
+            if entry is None:
+                return 0.0
+            try:
+                input_rate = float(entry.get("input_cost_per_token") or 0.0)
+                cached_raw = entry.get("cache_read_input_token_cost")
+                cached_rate = float(cached_raw) if cached_raw is not None else input_rate
+                output_rate = float(entry.get("output_cost_per_token") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            uncached_tokens = max(0, prompt_tokens - cached)
+            total = max(
+                0.0,
+                (uncached_tokens * input_rate)
+                + (cached * cached_rate)
+                + (completion_tokens * output_rate),
+            )
+            return total * 0.5 if is_batch else total
+
+        try:
+            litellm = _load_litellm()
+            try:
+                prompt_cost, completion_cost = litellm.cost_per_token(
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cache_read_input_tokens=cached,
+                )
+            except TypeError:
+                prompt_cost, completion_cost = litellm.cost_per_token(
+                    model=model,
+                    prompt_tokens=max(0, prompt_tokens - cached),
+                    completion_tokens=completion_tokens,
+                )
+            total = max(0.0, float(prompt_cost) + float(completion_cost))
+            return total * 0.5 if is_batch else total
+        except Exception:
+            return 0.0
 
     def complete(
         self,
@@ -149,10 +357,12 @@ class LLMGateway:
         temperature: float = 0.3,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
+        source_token_estimate: int | None = None,
     ) -> LLMResponse:
-        """Виконує запит до LLM із перевірками безпеки, ретраями та логуванням витрат."""
-        self._ensure_circuit_breaker_open(project_id)
+        """Виконує запит до LLM із перевірками бюджету, безпеки, ретраями та трекінгом."""
+        self._ensure_circuit_breaker_open(project_id, chapter_id=chapter_id)
 
+        api_key, api_base = self._settings.resolve_provider_credentials(model)
         resolved_max_tokens = max_tokens or self._settings.llm_default_max_tokens
         kwargs: dict[str, Any] = {
             "model": model,
@@ -163,22 +373,19 @@ class LLMGateway:
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if api_key:
+            kwargs["api_key"] = api_key
+        if api_base:
+            kwargs["api_base"] = api_base
 
         raw_response = self._invoke_with_retries(
             project_id=project_id,
             chapter_id=chapter_id,
+            model=model,
             kwargs=kwargs,
+            secret_value=api_key,
         )
         content, finish_reason = _extract_choice_content_and_reason(raw_response)
-
-        if finish_reason.strip().lower() in SAFETY_FINISH_REASONS:
-            self._handle_safety_refusal(
-                project_id=project_id,
-                chapter_id=chapter_id,
-                model_name=model,
-                finish_reason=finish_reason,
-            )
-
         input_tokens, cached_tokens, output_tokens = _extract_usage_metrics(raw_response)
         cost_usd = _compute_cost_usd(raw_response)
 
@@ -192,12 +399,22 @@ class LLMGateway:
             output_tokens=output_tokens,
             cost_usd=cost_usd,
         )
-        self._check_watchdog_after_response(
+
+        if finish_reason.strip().lower() in SAFETY_FINISH_REASONS:
+            self._handle_safety_refusal(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                model_name=model,
+                finish_reason=finish_reason,
+            )
+
+        self.check_output_watchdog(
             project_id=project_id,
             chapter_id=chapter_id,
             content=content,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            source_token_estimate=source_token_estimate,
         )
         self._reset_failure_counter(project_id)
 
@@ -209,6 +426,26 @@ class LLMGateway:
             cached_tokens=cached_tokens,
             output_tokens=output_tokens,
             cost_usd=cost_usd,
+        )
+
+    def check_output_watchdog(
+        self,
+        *,
+        project_id: int,
+        chapter_id: int | None,
+        content: str,
+        input_tokens: int,
+        output_tokens: int,
+        source_token_estimate: int | None = None,
+    ) -> None:
+        """Публічна перевірка результату (Realtime або Batch) на петлі, роздування та бюджет."""
+        self._check_watchdog_after_response(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            content=content,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            source_token_estimate=source_token_estimate,
         )
 
     def record_parsing_failure(
@@ -226,7 +463,7 @@ class LLMGateway:
         )
 
     def unlock_circuit_breaker(self, project_id: int) -> None:
-        """Ручне розблокування конвеєра користувачем після спрацювання Circuit Breaker."""
+        """Розблоковує конвеєр проєкту та фіксує точку скидання ліміту токенів."""
         with self._lock:
             self._consecutive_failures[project_id] = 0
 
@@ -235,6 +472,15 @@ class LLMGateway:
             if project is not None:
                 project.circuit_breaker_tripped = False
                 session.add(project)
+
+            max_log_id = int(
+                session.exec(
+                    select(func.coalesce(func.max(ApiUsageLog.id), 0)).where(
+                        ApiUsageLog.project_id == project_id
+                    )
+                ).one()
+                or 0
+            )
             session.add(
                 SystemEvent(
                     project_id=project_id,
@@ -244,9 +490,26 @@ class LLMGateway:
                     is_resolved=True,
                 )
             )
+            session.add(
+                SystemEvent(
+                    project_id=project_id,
+                    level=EventLevel.INFO,
+                    category="budget_reset",
+                    message=(
+                        "Точку обліку бюджету токенів оновлено після розблокування "
+                        f"(reset_after_log_id={max_log_id})."
+                    ),
+                    is_resolved=True,
+                )
+            )
 
-    def _ensure_circuit_breaker_open(self, project_id: int) -> None:
-        """Блокує виклик (Fail-Closed), якщо для проєкту вже активовано Circuit Breaker."""
+    def _ensure_circuit_breaker_open(
+        self,
+        project_id: int,
+        *,
+        chapter_id: int | None = None,
+    ) -> None:
+        """Блокує виклик (Fail-Closed), якщо активовано Circuit Breaker або ліміт бюджету."""
         with get_session(self._engine) as session:
             project = session.get(Project, project_id)
             if project is not None and project.circuit_breaker_tripped:
@@ -257,24 +520,47 @@ class LLMGateway:
                     project_id=project_id,
                 )
 
+        total_tokens = self._get_project_total_tokens(project_id)
+        if total_tokens > self._settings.circuit_breaker_token_budget_limit:
+            self._trip_circuit_breaker(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                reason="token_budget_exceeded",
+                message=(
+                    f"Вичерпано бюджет токенів проєкту перед запуском: {total_tokens} "
+                    f"> {self._settings.circuit_breaker_token_budget_limit}."
+                ),
+            )
+
     def _invoke_with_retries(
         self,
         *,
         project_id: int,
         chapter_id: int | None,
+        model: str,
         kwargs: dict[str, Any],
+        secret_value: str | None,
     ) -> Any:
-        """Виконує виклик LLM з обмеженими ретраями та експоненційною затримкою."""
+        """Виконує виклик LLM із розумними ретраями та одним обліком логічного збою."""
+        completion_fn = self._completion_fn or _load_litellm().completion
         max_attempts = self._settings.llm_max_retries + 1
         last_error: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
             try:
-                return self._completion_fn(**kwargs)
+                return completion_fn(**kwargs)
             except (SafetyRefusalError, CircuitBreakerError):
                 raise
             except Exception as exc:
                 last_error = exc
+                if _is_safety_exception(exc):
+                    self._handle_safety_refusal(
+                        project_id=project_id,
+                        chapter_id=chapter_id,
+                        model_name=model,
+                        finish_reason="content_policy_violation",
+                    )
+
                 logger.warning(
                     "Збій виклику LLM (спроба %d/%d, project_id=%d): %s",
                     attempt,
@@ -282,17 +568,21 @@ class LLMGateway:
                     project_id,
                     type(exc).__name__,
                 )
-                self._register_failure(
-                    project_id=project_id,
-                    chapter_id=chapter_id,
-                    detail=f"Помилка LLM API ({type(exc).__name__})",
-                )
+                if _is_non_retryable_error(exc):
+                    break
                 if attempt < max_attempts:
                     backoff = (2.0 ** (attempt - 1)) + random.uniform(0.0, 0.5)  # noqa: S311
                     self._sleep_fn(backoff)
 
+        assert last_error is not None
+        self._register_failure(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            detail=f"Помилка LLM API ({type(last_error).__name__})",
+        )
+        safe_detail = _redact_sensitive_text(str(last_error), secret_value)
         raise LLMProviderError(
-            f"Не вдалося отримати відповідь LLM після {max_attempts} спроб: {last_error}"
+            f"Не вдалося отримати відповідь LLM ({type(last_error).__name__}): {safe_detail}"
         ) from last_error
 
     def _handle_safety_refusal(
@@ -339,13 +629,19 @@ class LLMGateway:
         content: str,
         input_tokens: int,
         output_tokens: int,
+        source_token_estimate: int | None = None,
     ) -> None:
-        """Перевіряє відповідь на петлі генерації та перевищення бюджету токенів."""
+        """Перевіряє відповідь на петлі генерації, роздування та перевищення бюджету."""
         ratio_limit = self._settings.circuit_breaker_output_ratio_limit
+        baseline_tokens = (
+            source_token_estimate
+            if source_token_estimate is not None and source_token_estimate > 0
+            else input_tokens
+        )
         if (
-            input_tokens > 0
+            baseline_tokens > 0
             and output_tokens >= MIN_OUTPUT_TOKENS_FOR_RATIO_CHECK
-            and output_tokens > input_tokens * ratio_limit
+            and output_tokens > baseline_tokens * ratio_limit
         ):
             self._trip_circuit_breaker(
                 project_id=project_id,
@@ -353,7 +649,7 @@ class LLMGateway:
                 reason="output_ratio_exceeded",
                 message=(
                     f"Аномальне роздування відповіді: output_tokens={output_tokens} "
-                    f"> {ratio_limit}x від input_tokens={input_tokens}."
+                    f"> {ratio_limit}x від baseline_tokens={baseline_tokens}."
                 ),
             )
 
@@ -468,8 +764,27 @@ class LLMGateway:
 
     def _get_project_total_tokens(self, project_id: int) -> int:
         with get_session(self._engine) as session:
+            reset_stmt = (
+                select(SystemEvent.message)
+                .where(
+                    SystemEvent.project_id == project_id,
+                    SystemEvent.category == "budget_reset",
+                )
+                .order_by(col(SystemEvent.id).desc())
+                .limit(1)
+            )
+            reset_msg = session.exec(reset_stmt).first()
+            after_log_id = 0
+            if reset_msg:
+                match = _BUDGET_RESET_RE.search(reset_msg)
+                if match:
+                    after_log_id = int(match.group(1))
+
             stmt = select(
                 func.coalesce(func.sum(ApiUsageLog.input_tokens + ApiUsageLog.output_tokens), 0)
-            ).where(ApiUsageLog.project_id == project_id)
+            ).where(
+                ApiUsageLog.project_id == project_id,
+                col(ApiUsageLog.id) > after_log_id,
+            )
             total = session.exec(stmt).one()
             return int(total or 0)

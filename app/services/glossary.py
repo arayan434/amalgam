@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import ahocorasick
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func
 from sqlmodel import Session, col, or_, select
 
 from app.core.config import Settings, get_settings
@@ -33,15 +34,25 @@ _STAGE_FORMAT_CONTRACTS: dict[Literal["stage1", "stage2", "stage3"], str] = {
         '"aliases": ["..."], "category": "character|location|skill|item|other", '
         '"gender_or_notes": "..."}], '
         '"chapter_summary": "Короткий подієвий підсумок глави (2–3 речення).", '
-        '"flags": [{"severity": "info|warning|critical", "description": "..."}]}\n'
+        '"flags": [{"paragraph_index": 0, "quote": "...", '
+        '"level": "warning|critical", "explanation": "..."}]}\n'
+        "Поле paragraph_index — 0-базовий індекс абзацу в <source_text>; "
+        "якщо зауважень немає, поверни порожній масив [].\n"
         "</output_contract>"
     ),
     "stage2": (
         "<output_contract>\n"
         "Поверни відповідь строго в XML-тегах:\n"
         "<translation>\n...\n</translation>\n"
-        "<flags>\n...\n</flags>\n"
-        "ІНВАРІАНТИ ЦІЛІСНОСТІ: збережи 100% усіх якорів [[IMG:xxx]] без змін, "
+        "<flags>\n"
+        '<flag paragraph_index="0" level="warning|critical" quote="..." explanation="..."/>\n'
+        "</flags>\n"
+        "Атрибут paragraph_index — 0-базовий індекс абзацу в поточному тексті; "
+        "якщо зауважень немає, залиш <flags></flags> порожнім.\n"
+        "КОНТЕКСТ ПЕРЕКРИТТЯ: блок <previous_context> (якщо присутній) призначений ВИКЛЮЧНО "
+        "для читання та узгодження стилю — НІКОЛИ не перекладай і не повторюй його у "
+        "<translation>.\n"
+        "ІНВАРІАНТИ ЦІЛІСНОСТІ: збережи 100% усіх якорів [[IMG:xxx]] без змін і дублювань, "
         "системних вікон у квадратних дужках [...], роздільників сцен *** та курсиву *...*.\n"
         "</output_contract>"
     ),
@@ -49,10 +60,21 @@ _STAGE_FORMAT_CONTRACTS: dict[Literal["stage1", "stage2", "stage3"], str] = {
         "<output_contract>\n"
         "Поверни відповідь строго в XML-тегах:\n"
         "<edited_text>\n...\n</edited_text>\n"
-        "<footnotes>\n...\n</footnotes>\n"
-        "<summary_update>\n...\n</summary_update>\n"
-        "<flags>\n...\n</flags>\n"
-        "ІНВАРІАНТИ ЦІЛІСНОСТІ: збережи 100% усіх якорів [[IMG:xxx]] без змін, "
+        "<footnotes>\n"
+        '<footnote marker="[1]">Текст примітки</footnote>\n'
+        "</footnotes>\n"
+        "<summary_update>\n"
+        "Короткий оновлений підсумок глави (2–3 речення) або залиш порожнім.\n"
+        "</summary_update>\n"
+        "<flags>\n"
+        '<flag paragraph_index="0" level="warning|critical" quote="..." explanation="..."/>\n'
+        "</flags>\n"
+        "Якщо приміток або зауважень немає, залиш <footnotes></footnotes> та/або "
+        "<flags></flags> порожніми. Атрибут paragraph_index — 0-базовий індекс абзацу "
+        "в поточному тексті.\n"
+        "КОНТЕКСТ ПЕРЕКРИТТЯ: блок <previous_context> (якщо присутній) призначений ВИКЛЮЧНО "
+        "для читання та узгодження стилю — НІКОЛИ не повторюй його в <edited_text>.\n"
+        "ІНВАРІАНТИ ЦІЛІСНОСТІ: збережи 100% усіх якорів [[IMG:xxx]] без змін і дублювань, "
         "системних вікон [...], роздільників сцен *** та курсиву *...*.\n"
         "</output_contract>"
     ),
@@ -119,13 +141,73 @@ def _merge_aliases(existing: Sequence[str], incoming: Sequence[str]) -> list[str
     return merged
 
 
+def _is_cjk_or_hangul(ch: str) -> bool:
+    """Повертає True для ієрогліфів CJK, хірагани, катакани та хангиля."""
+    code = ord(ch)
+    return (
+        0x1100 <= code <= 0x11FF
+        or 0x3040 <= code <= 0x30FF
+        or 0x3130 <= code <= 0x318F
+        or 0x31F0 <= code <= 0x31FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xA960 <= code <= 0xA97F
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xD7B0 <= code <= 0xD7FF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF65 <= code <= 0xFF9F
+        or 0x20000 <= code <= 0x2FA1F
+    )
+
+
+def _is_latin_or_cyrillic(ch: str) -> bool:
+    """Повертає True для літер латиниці та кирилиці."""
+    if not ch.isalpha():
+        return False
+    name = unicodedata.name(ch, "")
+    return "LATIN" in name or "CYRILLIC" in name
+
+
+def _requires_word_boundary(needle: str) -> bool:
+    """Повертає True для ключів із латиниці/кирилиці (без CJK/Hangul)."""
+    has_latin_or_cyrillic = False
+    for ch in needle:
+        if _is_cjk_or_hangul(ch):
+            return False
+        if _is_latin_or_cyrillic(ch):
+            has_latin_or_cyrillic = True
+    return has_latin_or_cyrillic
+
+
+def _has_word_boundary(text: str, start_idx: int, end_idx: int) -> bool:
+    """Перевіряє, що символи навколо [start_idx..end_idx] не є алфавітно-цифровими."""
+    if start_idx > 0 and text[start_idx - 1].isalnum():
+        return False
+    next_idx = end_idx + 1
+    return not (next_idx < len(text) and text[next_idx].isalnum())
+
+
 def _build_needle_automaton(needle_map: dict[str, set[int]]) -> ahocorasick.Automaton:
-    """Будує та компілює автомат Ахо — Корасік для словника нормалізованих рядків."""
+    """Будує та компілює автомат Ахо — Корасік із метаданими перевірки меж слів."""
     automaton = ahocorasick.Automaton()
     for needle, term_ids in needle_map.items():
-        automaton.add_word(needle, term_ids)
+        automaton.add_word(needle, (len(needle), _requires_word_boundary(needle), term_ids))
     automaton.make_automaton()
     return automaton
+
+
+def _iter_matched_term_ids(
+    automaton: ahocorasick.Automaton,
+    text: str,
+) -> Iterator[set[int]]:
+    """Ітерує множини term_id з урахуванням меж слів для латиниці/кирилиці."""
+    lowered = text.lower()
+    for end_idx, (needle_len, needs_boundary, term_ids) in automaton.iter(lowered):
+        if needs_boundary:
+            start_idx = end_idx - needle_len + 1
+            if not _has_word_boundary(lowered, start_idx, end_idx):
+                continue
+        yield term_ids
 
 
 def _collect_term_needles(
@@ -152,13 +234,13 @@ def _collect_term_needles(
 
 
 def _deduplicate_extracted_inputs(terms: Sequence[ExtractedTermInput]) -> list[ExtractedTermInput]:
-    """Дедуплікує вхідні терміни за original_term (без пробілів по краях) та відкидає порожні."""
+    """Дедуплікує вхідні терміни за original_term та відкидає записи без оригіналу/перекладу."""
     ordered: dict[str, ExtractedTermInput] = {}
     for item in terms:
         original = item.original_term.strip()
-        if not original:
-            continue
         translated = item.translated_term.strip()
+        if not original or not translated:
+            continue
         category = item.category.strip() or "other"
         notes = item.gender_or_notes.strip()
         aliases = tuple(_merge_aliases((), item.aliases))
@@ -270,7 +352,7 @@ class GlossaryService:
 
         automaton = _build_needle_automaton(needle_map)
         matched_ids: set[int] = set()
-        for _, term_ids in automaton.iter(text.lower()):
+        for term_ids in _iter_matched_term_ids(automaton, text):
             matched_ids.update(term_ids)
 
         return sorted(
@@ -420,7 +502,7 @@ class GlossaryService:
         for chapter in chapters:
             texts = (chapter.raw_text, chapter.draft_text or "", chapter.final_text or "")
             if any(
-                text and next(automaton.iter(text.lower()), None) is not None
+                text and next(_iter_matched_term_ids(automaton, text), None) is not None
                 for text in texts
             ):
                 affected.append(chapter)
@@ -505,8 +587,12 @@ class GlossaryService:
         merged_aliases = _merge_aliases(parse_aliases_json(existing.aliases_json), item.aliases)
         existing.aliases_json = json.dumps(merged_aliases, ensure_ascii=False)
 
-        if not existing.category.strip() and item.category:
-            existing.category = item.category
+        existing_cat = existing.category.strip()
+        incoming_cat = item.category.strip()
+        if incoming_cat and (
+            not existing_cat or (existing_cat == "other" and incoming_cat != "other")
+        ):
+            existing.category = incoming_cat
         if not existing.gender_or_notes.strip() and item.gender_or_notes:
             existing.gender_or_notes = item.gender_or_notes
         if existing.status != GlossaryStatus.CONFIRMED and item.translated_term:
@@ -578,6 +664,17 @@ class ChronologyService:
             summary_text=cleaned_summary,
         )
         with get_session(self._engine) as session:
+            overlapping = session.exec(
+                select(ArcSummary)
+                .where(ArcSummary.project_id == project_id)
+                .where(ArcSummary.start_chapter <= end_chapter)
+                .where(ArcSummary.end_chapter >= start_chapter)
+            ).first()
+            if overlapping is not None:
+                raise GlossaryError(
+                    f"Діапазон арки [{start_chapter}–{end_chapter}] перетинається "
+                    f"з існуючою аркою [{overlapping.start_chapter}–{overlapping.end_chapter}]."
+                )
             session.add(arc)
         return arc
 
@@ -598,8 +695,8 @@ class ChronologyService:
                 .where(Chapter.project_id == project_id)
                 .where(Chapter.chapter_number < before_chapter)
                 .where(col(Chapter.chapter_summary).is_not(None))
-                .where(Chapter.chapter_summary != "")
-                .order_by(col(Chapter.chapter_number).desc())
+                .where(func.trim(col(Chapter.chapter_summary), " \t\n\r") != "")
+                .order_by(col(Chapter.chapter_number).desc(), col(Chapter.id).desc())
                 .limit(window_size)
             )
             recent_desc = list(session.exec(statement).all())

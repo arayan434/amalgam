@@ -14,27 +14,75 @@ DEFAULT_BASE_DIR: Path = Path(__file__).resolve().parents[2]
 MAX_UPLOAD_SIZE_BYTES: int = 50 * 1024 * 1024  # 50 МБ
 
 
-def safe_resolve_path(base_dir: Path, target_path: Path | str) -> Path:
+def safe_resolve_path(
+    base_dir: Path,
+    target_path: Path | str,
+    *,
+    allow_base: bool = False,
+) -> Path:
     """Канонізує шлях і гарантує, що він знаходиться всередині base_dir (CWE-22)."""
-    resolved_base = base_dir.resolve()
-    candidate = Path(target_path)
-    resolved_target = (
-        candidate.resolve()
-        if candidate.is_absolute()
-        else (resolved_base / candidate).resolve()
-    )
+    raw_text = str(target_path)
+    if "\x00" in raw_text or (not allow_base and not raw_text.strip()):
+        raise PathSecurityError(f"Некоректний або порожній шлях: '{target_path}'.")
+
+    try:
+        resolved_base = base_dir.resolve()
+        candidate = Path(target_path)
+        resolved_target = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (resolved_base / candidate).resolve()
+        )
+    except (ValueError, OSError) as exc:
+        raise PathSecurityError(f"Неможливо безпечно розв'язати шлях '{target_path}'.") from exc
+
     if not resolved_target.is_relative_to(resolved_base):
         raise PathSecurityError(
             f"Шлях '{target_path}' виходить за межі дозволеної директорії '{resolved_base}'."
         )
+    if not allow_base and resolved_target == resolved_base:
+        raise PathSecurityError(
+            f"Шлях '{target_path}' не може вказувати безпосередньо на базову директорію."
+        )
     return resolved_target
+
+
+def _read_secret(secret: SecretStr | None) -> str | None:
+    if secret is None:
+        return None
+    val = secret.get_secret_value().strip()
+    return val or None
+
+
+def _detect_provider_from_model(model: str) -> str:
+    lowered = model.strip().lower()
+    if "/" in lowered:
+        prefix = lowered.split("/", 1)[0]
+        if prefix in {"gemini", "google", "vertex_ai"}:
+            return "gemini"
+        if prefix in {"anthropic", "claude"}:
+            return "anthropic"
+        if prefix in {"openai", "azure"}:
+            return "openai"
+        if prefix == "openrouter":
+            return "openrouter"
+        if prefix in {"ollama", "ollama_chat"}:
+            return "ollama"
+
+    if lowered.startswith(("gemini", "models/gemini")):
+        return "gemini"
+    if lowered.startswith("claude"):
+        return "anthropic"
+    if lowered.startswith(("gpt-", "o1", "o3", "o4", "chatgpt")):
+        return "openai"
+    return "unknown"
 
 
 class Settings(BaseSettings):
     """Налаштування застосунку Amalgam (12-Factor App)."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(DEFAULT_BASE_DIR / ".env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -72,16 +120,18 @@ class Settings(BaseSettings):
 
     @property
     def resolved_data_dir(self) -> Path:
-        """Повертає абсолютний шлях до директорії даних."""
+        """Повертає абсолютний шлях до директорії даних (відносно base_dir для відносних шляхів)."""
         if self.data_dir is not None:
-            return self.data_dir.resolve()
+            candidate = self.data_dir
+            return (candidate if candidate.is_absolute() else self.base_dir / candidate).resolve()
         return (self.base_dir / "data").resolve()
 
     @property
     def resolved_presets_dir(self) -> Path:
         """Повертає абсолютний шлях до директорії YAML-пресетів."""
         if self.presets_dir is not None:
-            return self.presets_dir.resolve()
+            candidate = self.presets_dir
+            return (candidate if candidate.is_absolute() else self.base_dir / candidate).resolve()
         return (self.base_dir / "presets").resolve()
 
     @property
@@ -103,6 +153,22 @@ class Settings(BaseSettings):
     def media_dir(self) -> Path:
         """Директорія витягнутих ілюстрацій."""
         return self.resolved_data_dir / "media"
+
+    def resolve_provider_credentials(self, model: str) -> tuple[str | None, str | None]:
+        """Повертає (api_key, api_base) для вказаної моделі з налаштувань .env."""
+        provider = _detect_provider_from_model(model)
+        if provider == "gemini":
+            return _read_secret(self.gemini_api_key), None
+        if provider == "anthropic":
+            return _read_secret(self.anthropic_api_key), None
+        if provider == "openai":
+            return _read_secret(self.openai_api_key), None
+        if provider == "openrouter":
+            return _read_secret(self.openrouter_api_key), None
+        if provider == "ollama":
+            base = self.ollama_base_url.strip() or None
+            return None, base
+        return None, None
 
     def ensure_directories(self) -> None:
         """Створює робочі директорії даних, якщо вони ще не існують."""

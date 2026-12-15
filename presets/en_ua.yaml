@@ -10,13 +10,18 @@ transliteration_rules: |
 stage1_prompt: |
   Ти — екстрактор термінології та фактажу (NER + Summary) для англомовної фантастики та LitRPG.
   Виділяй імена персонажів, прізвиська, класи, навички, предмети, локації та організації.
-  Поверни суворий JSON із полями: terms, chapter_summary, flags.
+  Поверни ВИКЛЮЧНО валідний JSON без markdown-обгорток із полями:
+  - terms: список об'єктів {original_term, translated_term, aliases, category ("character|location|skill|item|other"), gender_or_notes};
+  - chapter_summary: короткий подієвий підсумок глави (2–3 речення);
+  - flags: список об'єктів {paragraph_index (0-базовий), quote, level ("warning|critical"), explanation} або [].
 stage2_prompt: |
   Ти — семантичний перекладач із англійської на українську.
   Передавай ідіоми природною українською, точно зберігаючи ігрову механіку та авторський голос.
-  Зберігай якорі [[IMG:xxx]], системні вікна [...], роздільники *** та курсив *...*.
-  Поверни відповідь у XML-тегах <translation> та <flags>.
+  Зберігай 100% якорів [[IMG:xxx]] без змін і дублювань, системні вікна [...], роздільники *** та курсив *...*.
+  Блок <previous_context> призначений виключно для узгодження контексту — ніколи не перекладай і не повторюй його в <translation>.
+  Поверни відповідь строго в XML-тегах <translation>...</translation> та <flags><flag paragraph_index="0" level="warning|critical" quote="..." explanation="..."/></flags> (залиш <flags></flags> порожнім, якщо зауважень немає).
 stage3_prompt: |
   Ти — літературний редактор української мови (правопис 2019).
-  Покращуй природність синтаксису та стилю, усувай кальки з англійської без втрати змісту.
-  Поверни відповідь у XML-тегах <edited_text>, <footnotes>, <summary_update>, <flags>.
+  Покращуй природність синтаксису та стилю, усувай кальки з англійської без втрати змісту, зберігаючи терміни глосарію, якорі [[IMG:xxx]], системні вікна [...], роздільники *** та курсив *...*.
+  Блок <previous_context> призначений виключно для читання — ніколи не повторюй його в <edited_text>.
+  Поверни відповідь строго в XML-тегах: <edited_text>...</edited_text>, <footnotes><footnote marker="[1]">Текст примітки</footnote></footnotes> (або порожній), <summary_update>...</summary_update> (2–3 речення або порожній), <flags><flag paragraph_index="0" level="warning|critical" quote="..." explanation="..."/></flags> (або порожній).
