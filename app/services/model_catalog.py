@@ -34,7 +34,6 @@ _PROVIDER_LABELS: dict[str, str] = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "openrouter": "OpenRouter",
-    "ollama": "Ollama",
 }
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
@@ -42,7 +41,6 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(api[_-]?key|x-goog-api-key|authorization)\s*[=:]\s*\S+"),
 )
 _MAX_GEMINI_PAGES: int = 5
-_OLLAMA_TIMEOUT_SECONDS: float = 2.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +215,6 @@ class ModelCatalogService:
                 _read_secret_value(self._settings.openrouter_api_key),
                 self._fetch_openrouter,
             ),
-            ("ollama", self._settings.ollama_base_url.strip() or None, self._fetch_ollama),
         ]
 
         for provider, credential, fetcher in provider_jobs:
@@ -403,33 +400,6 @@ class ModelCatalogService:
                     id=f"openrouter/{raw_id}",
                     display_name=display_name or raw_id,
                     provider="openrouter",
-                )
-            )
-        return models
-
-    def _fetch_ollama(self, base_url: str) -> list[AvailableModelDTO]:
-        endpoint = f"{base_url.rstrip('/')}/api/tags"
-        timeout = min(self._timeout_seconds, _OLLAMA_TIMEOUT_SECONDS)
-        with self._build_client(timeout_seconds=timeout) as client:
-            response = client.get(endpoint)
-        if not response.is_success:
-            raise ValueError(_extract_http_error_detail(response))
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise ValueError("Некоректний формат відповіді Ollama /api/tags.")
-
-        models: list[AvailableModelDTO] = []
-        for raw_item in payload.get("models") or []:
-            if not isinstance(raw_item, dict):
-                continue
-            name = str(raw_item.get("name") or raw_item.get("model") or "").strip()
-            if not name:
-                continue
-            models.append(
-                AvailableModelDTO(
-                    id=f"ollama/{name}",
-                    display_name=name,
-                    provider="ollama",
                 )
             )
         return models

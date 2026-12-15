@@ -66,8 +66,6 @@ def _detect_provider_from_model(model: str) -> str:
             return "openai"
         if prefix == "openrouter":
             return "openrouter"
-        if prefix in {"ollama", "ollama_chat"}:
-            return "ollama"
 
     if lowered.startswith(("gemini", "models/gemini")):
         return "gemini"
@@ -102,7 +100,6 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = Field(default=None)
     openai_api_key: SecretStr | None = Field(default=None)
     openrouter_api_key: SecretStr | None = Field(default=None)
-    ollama_base_url: str = Field(default="http://localhost:11434")
 
     # Обмеження безпеки, БД та ресурсів
     max_upload_size_bytes: int = Field(default=MAX_UPLOAD_SIZE_BYTES, gt=0)
@@ -165,9 +162,6 @@ class Settings(BaseSettings):
             return _read_secret(self.openai_api_key), None
         if provider == "openrouter":
             return _read_secret(self.openrouter_api_key), None
-        if provider == "ollama":
-            base = self.ollama_base_url.strip() or None
-            return None, base
         return None, None
 
     def ensure_directories(self) -> None:

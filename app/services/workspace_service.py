@@ -1292,13 +1292,6 @@ class WorkspaceService:
             )
             for provider, env_var, secret in secret_specs
         ]
-        statuses.append(
-            ApiKeyStatusDTO(
-                provider="Ollama (локальний)",
-                env_var="OLLAMA_BASE_URL",
-                is_configured=bool(self._settings.ollama_base_url.strip()),
-            )
-        )
         return statuses
 
     def get_usage_summary(self, project_id: int | None = None) -> UsageSummaryDTO:

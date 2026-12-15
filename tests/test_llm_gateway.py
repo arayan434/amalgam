@@ -292,7 +292,7 @@ def test_llm_gateway_forwards_credentials_and_api_base(tmp_data_dir: Path) -> No
     configured = settings.model_copy(
         update={
             "gemini_api_key": SecretStr("AIzaSecretTestKey123456"),
-            "ollama_base_url": "http://localhost:11434",
+            "openrouter_api_key": SecretStr("sk-or-secret-test-999"),
         }
     )
     captured_calls: list[dict[str, Any]] = []
@@ -319,14 +319,14 @@ def test_llm_gateway_forwards_credentials_and_api_base(tmp_data_dir: Path) -> No
             project_id=project_id,
             chapter_id=chapter_id,
             stage="stage2",
-            model="ollama/qwen3:14b",
+            model="openrouter/google/gemini-2.5-flash",
             messages=[{"role": "user", "content": "test"}],
         )
 
         assert captured_calls[0]["api_key"] == "AIzaSecretTestKey123456"
         assert "api_base" not in captured_calls[0]
-        assert "api_key" not in captured_calls[1]
-        assert captured_calls[1]["api_base"] == "http://localhost:11434"
+        assert captured_calls[1]["api_key"] == "sk-or-secret-test-999"
+        assert "api_base" not in captured_calls[1]
     finally:
         engine.dispose()
 

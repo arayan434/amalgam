@@ -72,7 +72,6 @@ def test_gemini_pagination_header_auth_and_filtering(tmp_data_dir: Path) -> None
         openai_api_key=None,
         anthropic_api_key=None,
         openrouter_api_key=None,
-        ollama_base_url="",
     )
     service = ModelCatalogService(
         settings=settings,
@@ -98,7 +97,7 @@ def test_gemini_pagination_header_auth_and_filtering(tmp_data_dir: Path) -> None
     assert len(captured_requests) == 4
 
 
-def test_openai_anthropic_openrouter_ollama_and_partial_failure_redaction(
+def test_openai_anthropic_openrouter_and_partial_failure_redaction(
     tmp_data_dir: Path,
 ) -> None:
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -134,14 +133,6 @@ def test_openai_anthropic_openrouter_ollama_and_partial_failure_redaction(
                     ]
                 }
             )
-        if host == "localhost":
-            return _json_response(
-                {
-                    "models": [
-                        {"name": "qwen3:14b"},
-                    ]
-                }
-            )
         raise AssertionError(f"Неочікуваний хост: {host}")
 
     settings = Settings(
@@ -150,7 +141,6 @@ def test_openai_anthropic_openrouter_ollama_and_partial_failure_redaction(
         openai_api_key=SecretStr("sk-openai-test-9999999"),
         anthropic_api_key=SecretStr("sk-ant-secret-key-12345"),
         openrouter_api_key=SecretStr("sk-or-test-12345"),
-        ollama_base_url="http://localhost:11434",
     )
     service = ModelCatalogService(
         settings=settings,
@@ -160,7 +150,6 @@ def test_openai_anthropic_openrouter_ollama_and_partial_failure_redaction(
     result = service.list_available_models()
     model_ids = [m.id for m in result.models]
     assert model_ids == [
-        "ollama/qwen3:14b",
         "openai/gpt-4.1",
         "openai/gpt-4o-mini",
         "openrouter/google/gemini-2.5-flash",
@@ -177,7 +166,7 @@ def test_openai_anthropic_openrouter_ollama_and_partial_failure_redaction(
     assert "[REDACTED]" in err_text
 
     summary = format_model_catalog_summary(result)
-    assert "Доступно моделей (4)" in summary
+    assert "Доступно моделей (3)" in summary
     assert "Anthropic" in summary
     assert "sk-ant-secret-key-12345" not in summary
 
