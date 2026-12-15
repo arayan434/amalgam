@@ -1062,7 +1062,19 @@ def _render_scope_filter_card(
         ).classes("min-w-[260px]")
 
 
-async def _render_supervisor_view(service: WorkspaceService, project_id: int | None) -> None:
+def _normalize_event_level_filter(raw_level: str | None) -> str:
+    """Нормалізує query-параметр фільтра рівня подій до канонічного ключа селектора."""
+    cleaned = str(raw_level or "all").strip().lower()
+    lookup = {key.lower(): key for key in _EVENT_LEVEL_OPTIONS}
+    return lookup.get(cleaned, "all")
+
+
+async def _render_supervisor_view(
+    service: WorkspaceService,
+    project_id: int | None,
+    *,
+    initial_level: str | None = None,
+) -> None:
     """Будує сторінку Центру уваги (AI-Супервізора) для всіх проєктів або одного проєкту."""
     project: ProjectCardDTO | None = None
     if project_id is not None:
@@ -1093,6 +1105,7 @@ async def _render_supervisor_view(service: WorkspaceService, project_id: int | N
             projects,
             pinned[0] if pinned is not None else None,
         ),
+        event_level_filter=_normalize_event_level_filter(initial_level),
     )
 
     batches_refresh_holder: list[Callable[[], Any]] = []
@@ -1155,8 +1168,8 @@ def register_supervisor_page(service: WorkspaceService) -> None:
     """Реєструє маршрути Центру уваги (Супервізора) в NiceGUI."""
 
     @ui.page("/supervisor")
-    async def _global_supervisor_page() -> None:
-        await _render_supervisor_view(service, None)
+    async def _global_supervisor_page(level: str | None = None) -> None:
+        await _render_supervisor_view(service, None, initial_level=level)
 
     @ui.page("/project/{project_id}/supervisor")
     async def _project_supervisor_page(project_id: int) -> None:

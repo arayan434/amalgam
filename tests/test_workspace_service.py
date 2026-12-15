@@ -946,3 +946,58 @@ def test_workspace_chapter_stage_files_materialization_and_system_open(
     opened = service.open_chapter_stage_in_system_editor(draft_dto.file_path)
     assert opened == draft_dto.file_path.resolve()
     assert opened_paths == [str(draft_dto.file_path.resolve())]
+
+
+def test_workspace_unresolved_alert_counts(tmp_data_dir: Path) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Alerts", language_preset_id=preset_id)
+    assert service.get_unresolved_alert_counts() == (0, 0)
+
+    with get_session(service._engine) as session:
+        session.add(
+            SystemEvent(
+                project_id=project.id,
+                level=EventLevel.WARNING,
+                category="batch",
+                message="W1",
+                is_resolved=False,
+            )
+        )
+        session.add(
+            SystemEvent(
+                project_id=project.id,
+                level=EventLevel.WARNING,
+                category="batch",
+                message="W2",
+                is_resolved=False,
+            )
+        )
+        session.add(
+            SystemEvent(
+                project_id=project.id,
+                level=EventLevel.CRITICAL,
+                category="circuit_breaker",
+                message="C1",
+                is_resolved=False,
+            )
+        )
+        session.add(
+            SystemEvent(
+                project_id=project.id,
+                level=EventLevel.CRITICAL,
+                category="circuit_breaker",
+                message="Resolved C",
+                is_resolved=True,
+            )
+        )
+        session.add(
+            SystemEvent(
+                project_id=project.id,
+                level=EventLevel.INFO,
+                category="info",
+                message="Info",
+                is_resolved=False,
+            )
+        )
+
+    assert service.get_unresolved_alert_counts() == (2, 1)

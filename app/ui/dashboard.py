@@ -24,6 +24,7 @@ from app.ui.theme import (
     clear_pinned_project_if_matches,
     render_circuit_breaker_banner,
     render_empty_state,
+    safe_notify,
     status_badge_meta,
 )
 
@@ -143,10 +144,13 @@ def _make_unlock_handler(
         try:
             await asyncio.to_thread(service.unlock_circuit_breaker, project_id)
         except AmalgamError as exc:
-            ui.notify(str(exc), type="negative")
+            safe_notify(None, str(exc), type="negative")
             return
-        ui.notify("Конвеєр розблоковано", type="positive")
-        await _invoke_refresh(on_refresh)
+        safe_notify(None, "Конвеєр розблоковано", type="positive")
+        try:
+            await _invoke_refresh(on_refresh)
+        except RuntimeError:
+            return
 
     return _unlock
 
@@ -802,19 +806,23 @@ def _render_pipeline_controls_section(
                     force_overwrite=force_overwrite,
                 )
             except CircuitBreakerError as exc:
-                ui.notify(f"Аварійна зупинка конвеєра: {exc}", type="negative")
-                await _invoke_refresh(on_refresh)
+                safe_notify(status_row, f"Аварійна зупинка конвеєра: {exc}", type="negative")
+                if not status_row.is_deleted:
+                    await _invoke_refresh(on_refresh)
                 return
             except SafetyRefusalError as exc:
-                ui.notify(
+                safe_notify(
+                    status_row,
                     f"Зупинка фільтром безпеки ({exc.model_name}, {exc.finish_reason}): {exc}",
                     type="negative",
                 )
-                await _invoke_refresh(on_refresh)
+                if not status_row.is_deleted:
+                    await _invoke_refresh(on_refresh)
                 return
             except AmalgamError as exc:
-                ui.notify(str(exc), type="negative")
-                await _invoke_refresh(on_refresh)
+                safe_notify(status_row, str(exc), type="negative")
+                if not status_row.is_deleted:
+                    await _invoke_refresh(on_refresh)
                 return
             finally:
                 _set_running_state(False)
@@ -825,15 +833,20 @@ def _render_pipeline_controls_section(
                 f"Оброблено глав: {len(results)} | "
                 f"Прапорців: {flags_count} | На перевірці: {paused_count}"
             )
-            ui.notify(summary_msg, type="warning" if paused_count > 0 else "positive")
-            await _invoke_refresh(on_refresh)
+            safe_notify(
+                status_row,
+                summary_msg,
+                type="warning" if paused_count > 0 else "positive",
+            )
+            if not status_row.is_deleted:
+                await _invoke_refresh(on_refresh)
 
         async def _submit_batch() -> None:
             if is_running:
                 return
             target_ids = get_target_ids()
             if not target_ids:
-                ui.notify("Немає глав у вибраному обсязі для Batch.", type="warning")
+                safe_notify(status_row, "Немає глав у вибраному обсязі для Batch.", type="warning")
                 return
 
             provider = str(provider_select.value or "gemini")
@@ -848,18 +861,21 @@ def _render_pipeline_controls_section(
                     chapter_ids=target_ids,
                 )
             except AmalgamError as exc:
-                ui.notify(str(exc), type="negative")
-                await _invoke_refresh(on_refresh)
+                safe_notify(status_row, str(exc), type="negative")
+                if not status_row.is_deleted:
+                    await _invoke_refresh(on_refresh)
                 return
             finally:
                 _set_running_state(False)
 
-            ui.notify(
+            safe_notify(
+                status_row,
                 f"Batch-завдання #{job.id} створено (статус: {job.status}, "
                 f"глав: {len(job.chapter_ids)})",
                 type="positive",
             )
-            await _invoke_refresh(on_refresh)
+            if not status_row.is_deleted:
+                await _invoke_refresh(on_refresh)
 
         realtime_btn.on_click(_run_realtime)
         batch_btn.on_click(_submit_batch)

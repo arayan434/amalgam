@@ -1712,6 +1712,7 @@ class BatchManager:
                     input_tokens=max(0, ordered_item.input_tokens),
                     output_tokens=max(0, ordered_item.output_tokens),
                     source_token_estimate=None,
+                    stage=stage,
                 )
         except CircuitBreakerError as exc:
             with get_session(self._engine) as session:

@@ -1494,6 +1494,24 @@ class WorkspaceService:
         """Повертає невирішені CRITICAL-сповіщення для банерів та трею."""
         return self._build_supervisor().get_unresolved_critical_events(project_id)
 
+    def get_unresolved_alert_counts(self) -> tuple[int, int]:
+        """Повертає (кількість_попереджень, кількість_помилок) серед невирішених подій."""
+        with get_session(self._engine) as session:
+            rows = session.execute(
+                sa_select(
+                    col(SystemEvent.level),
+                    func.count(col(SystemEvent.id)),
+                )
+                .where(col(SystemEvent.is_resolved).is_(False))
+                .where(col(SystemEvent.level).in_((EventLevel.WARNING, EventLevel.CRITICAL)))
+                .group_by(col(SystemEvent.level))
+            ).all()
+        counts = {level: int(total) for level, total in rows}
+        return (
+            counts.get(EventLevel.WARNING, 0),
+            counts.get(EventLevel.CRITICAL, 0),
+        )
+
     def resolve_system_event(self, event_id: int) -> SystemEventDTO:
         """Позначає системну подію як вирішену."""
         return self._build_supervisor().resolve_event(event_id)

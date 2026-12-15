@@ -528,3 +528,41 @@ def test_supervisor_resolve_initial_audit_project_id() -> None:
     assert supervisor_page_module._resolve_initial_audit_project_id(None, cards, 20) == 20
     assert supervisor_page_module._resolve_initial_audit_project_id(None, cards, 999) == 10
     assert supervisor_page_module._resolve_initial_audit_project_id(None, [], 20) is None
+    assert supervisor_page_module._normalize_event_level_filter("WARNING") == "WARNING"
+    assert supervisor_page_module._normalize_event_level_filter("warning") == "WARNING"
+    assert supervisor_page_module._normalize_event_level_filter("critical") == "CRITICAL"
+    assert supervisor_page_module._normalize_event_level_filter("invalid") == "all"
+
+
+def test_safe_notify_and_header_alerts_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def _fake_notify(message: str, **kwargs: Any) -> None:
+        if message == "raise_runtime":
+            raise RuntimeError("The parent element this slot belongs to has been deleted.")
+        calls.append((message, str(kwargs.get("type", ""))))
+
+    monkeypatch.setattr(theme_module.ui, "notify", _fake_notify)
+
+    class _Anchor:
+        def __init__(self, *, is_deleted: bool) -> None:
+            self.is_deleted = is_deleted
+
+    theme_module.safe_notify(_Anchor(is_deleted=True), "ignored", type="negative")
+    assert calls == []
+
+    theme_module.safe_notify(None, "raise_runtime", type="negative")
+    assert calls == []
+
+    theme_module.safe_notify(_Anchor(is_deleted=False), "ok", type="positive")
+    assert calls == [("ok", "positive")]
+
+    previous = theme_module.get_header_alerts_provider()
+    try:
+        def _provider() -> tuple[int, int]:
+            return (3, 1)
+
+        theme_module.set_header_alerts_provider(_provider)
+        assert theme_module.get_header_alerts_provider() is _provider
+    finally:
+        theme_module.set_header_alerts_provider(previous)

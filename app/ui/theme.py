@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from collections.abc import Callable
@@ -385,6 +386,34 @@ def theme_mode_icon(mode: ThemeMode) -> str:
 
 
 _THEME_CONTROLLER_ATTR: str = "_amalgam_theme_controller"
+HeaderAlertsProvider = Callable[[], tuple[int, int]]
+_HEADER_ALERTS_PROVIDER: HeaderAlertsProvider | None = None
+
+
+def set_header_alerts_provider(provider: HeaderAlertsProvider | None) -> None:
+    """Реєструє постачальник лічильників попереджень і помилок для шапки інтерфейсу."""
+    global _HEADER_ALERTS_PROVIDER
+    _HEADER_ALERTS_PROVIDER = provider
+
+
+def get_header_alerts_provider() -> HeaderAlertsProvider | None:
+    """Повертає зареєстрований постачальник лічильників попереджень і помилок."""
+    return _HEADER_ALERTS_PROVIDER
+
+
+def safe_notify(
+    anchor: Any | None,
+    message: str,
+    *,
+    type: Literal["positive", "negative", "warning", "info", "ongoing"] = "info",
+) -> None:
+    """Показує сповіщення NiceGUI лише якщо пов'язаний елемент і слот ще активні."""
+    if anchor is not None and getattr(anchor, "is_deleted", False):
+        return
+    try:
+        ui.notify(message, type=type)
+    except RuntimeError:
+        logger.debug("Пропущено сповіщення після закриття UI-слота: %s", message)
 
 
 class ThemeController:
@@ -457,6 +486,90 @@ def subscribe_theme_change(
         controller.subscribe(callback)
 
 
+def _apply_alert_badge_state(
+    badge: ui.row,
+    label: ui.label,
+    link: ui.link,
+    *,
+    count: int,
+    active_cls: str,
+    title_prefix: str,
+) -> None:
+    """Оновлює текст, контрастний бейдж і підказку індикатора в шапці."""
+    if badge.is_deleted or label.is_deleted or link.is_deleted:
+        return
+    normalized = max(0, int(count))
+    label.set_text(str(normalized))
+    badge.classes(
+        add=active_cls if normalized > 0 else "amalgam-badge-new",
+        remove="amalgam-badge-new" if normalized > 0 else active_cls,
+    )
+    hint = f"{title_prefix}: {normalized} (відкрити в Супервізорі)"
+    link.props(f'aria-label="{html.escape(hint, quote=True)}"')
+    link.tooltip(hint)
+
+
+def _render_header_alert_indicators() -> None:
+    """Рендерить індикатори попереджень і помилок поруч із перемикачем теми."""
+    base_cls = (
+        "amalgam-badge amalgam-badge-new items-center gap-1 px-2.5 py-1 "
+        "min-h-[36px] cursor-pointer"
+    )
+    with ui.link(target="/supervisor?level=warning").classes("no-underline") as warn_link:
+        warn_link.props('aria-label="Попередження: 0 (відкрити в Супервізорі)"')
+        warn_link.tooltip("Попередження: 0 (відкрити в Супервізорі)")
+        with ui.row().classes(base_cls) as warn_badge:
+            ui.icon("warning_amber", size="16px")
+            warn_label = ui.label("0").classes("text-xs font-semibold tabular-nums")
+
+    with ui.link(target="/supervisor?level=critical").classes("no-underline") as err_link:
+        err_link.props('aria-label="Помилки: 0 (відкрити в Супервізорі)"')
+        err_link.tooltip("Помилки: 0 (відкрити в Супервізорі)")
+        with ui.row().classes(base_cls) as err_badge:
+            ui.icon("error_outline", size="16px")
+            err_label = ui.label("0").classes("text-xs font-semibold tabular-nums")
+
+    provider = get_header_alerts_provider()
+    if provider is None:
+        return
+
+    poll_timer: ui.timer | None = None
+
+    async def _refresh_alerts() -> None:
+        if warn_badge.is_deleted or err_badge.is_deleted:
+            if poll_timer is not None:
+                poll_timer.cancel()
+            return
+        try:
+            warnings_count, errors_count = await asyncio.to_thread(provider)
+        except Exception:
+            logger.debug(
+                "Не вдалося оновити індикатори попереджень і помилок у шапці",
+                exc_info=True,
+            )
+            return
+
+        _apply_alert_badge_state(
+            warn_badge,
+            warn_label,
+            warn_link,
+            count=warnings_count,
+            active_cls="amalgam-badge-translated",
+            title_prefix="Попередження",
+        )
+        _apply_alert_badge_state(
+            err_badge,
+            err_label,
+            err_link,
+            count=errors_count,
+            active_cls="amalgam-badge-error",
+            title_prefix="Помилки",
+        )
+
+    ui.timer(0.05, _refresh_alerts, once=True)
+    poll_timer = ui.timer(5.0, _refresh_alerts)
+
+
 def build_page_shell(
     *,
     page_title: str,
@@ -504,16 +617,18 @@ def build_page_shell(
                     "text-sm font-medium text-[var(--amalgam-text-muted)]"
                 )
 
-        theme_btn = ui.button(icon=theme_mode_icon(saved_mode)).props(
-            'flat round dense aria-label="Перемкнути тему оформлення"'
-        )
-        theme_btn.classes("min-w-[36px] min-h-[36px]")
+        with ui.row().classes("items-center gap-1.5"):
+            _render_header_alert_indicators()
+            theme_btn = ui.button(icon=theme_mode_icon(saved_mode)).props(
+                'flat round dense aria-label="Перемкнути тему оформлення"'
+            )
+            theme_btn.classes("min-w-[36px] min-h-[36px]")
 
-        def _sync_theme_button(mode: ThemeMode) -> None:
-            theme_btn.props(f"icon={theme_mode_icon(mode)}")
+            def _sync_theme_button(mode: ThemeMode) -> None:
+                theme_btn.props(f"icon={theme_mode_icon(mode)}")
 
-        controller.subscribe(_sync_theme_button)
-        theme_btn.on_click(controller.toggle)
+            controller.subscribe(_sync_theme_button)
+            theme_btn.on_click(controller.toggle)
 
     with drawer:
         ui.label("Навігація").classes(

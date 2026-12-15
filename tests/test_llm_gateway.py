@@ -593,3 +593,61 @@ def test_load_litellm_enables_drop_params_and_fails_fast_on_unsupported(
         assert calls == 1
     finally:
         engine.dispose()
+
+
+def test_watchdog_allows_stage1_and_short_chapter_reasoning_overhead(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                content='{"entities": [], "chapter_summary": "Пролог.", "flags": []}',
+                prompt_tokens=1500,
+                completion_tokens=662,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+        # На Етапі 1 навіть при 12 токенах оригіналу 662 токени JSON/reasoning не триплять breaker
+        s1_resp = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage1",
+            model="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            messages=[{"role": "user", "content": "Title"}],
+            source_token_estimate=12,
+        )
+        assert s1_resp.output_tokens == 662
+
+        # Для дуже коротких глав (<40 токенів) 662 токени на Stage 2 не триплять breaker
+        s2_short = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="test-model",
+            messages=[{"role": "user", "content": "Title"}],
+            source_token_estimate=12,
+        )
+        assert s2_short.output_tokens == 662
+
+        # Але аномальне роздування (>= 1000 токенів) навіть для короткої глави усе одно блокується
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            content="унікальний текст перекладу",
+            prompt_tokens=100,
+            completion_tokens=1200,
+        )
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "Title"}],
+                source_token_estimate=12,
+            )
+        assert exc_info.value.reason == "output_ratio_exceeded"
+    finally:
+        engine.dispose()

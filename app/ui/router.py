@@ -18,6 +18,7 @@ from app.ui.import_export import register_import_export_page
 from app.ui.reader import register_reader_page
 from app.ui.settings_page import register_settings_page
 from app.ui.supervisor_page import register_supervisor_page
+from app.ui.theme import set_header_alerts_provider
 
 DEFAULT_WINDOW_SIZE: tuple[int, int] = (1280, 860)
 MIN_WINDOW_SIZE: tuple[int, int] = (960, 640)
@@ -28,6 +29,7 @@ _REGISTERED_SHUTDOWN_HANDLER: Any | None = None
 def register_all_pages(service: WorkspaceService | None = None) -> WorkspaceService:
     """Реєструє всі маршрути Web UI на базі єдиного WorkspaceService."""
     workspace_service = service or WorkspaceService()
+    set_header_alerts_provider(workspace_service.get_unresolved_alert_counts)
     register_dashboard_page(workspace_service)
     register_settings_page(workspace_service)
     register_reader_page(workspace_service)

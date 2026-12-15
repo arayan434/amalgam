@@ -43,6 +43,9 @@ SAFETY_FINISH_REASONS: frozenset[str] = frozenset(
     {"content_filter", "safety", "refusal", "content_policy_violation"}
 )
 MIN_OUTPUT_TOKENS_FOR_RATIO_CHECK: int = 200
+MIN_SHORT_CHAPTER_OUTPUT_TOKENS: int = 1000
+MIN_STAGE1_OUTPUT_TOKENS_FOR_RATIO_CHECK: int = 2000
+SHORT_CHAPTER_BASELINE_TOKENS: int = 40
 NGRAM_SIZE: int = 8
 CJK_NGRAM_SIZE: int = 12
 NON_RETRYABLE_ERROR_NAMES: frozenset[str] = frozenset(
@@ -421,6 +424,7 @@ class LLMGateway:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             source_token_estimate=source_token_estimate,
+            stage=stage,
         )
         self._reset_failure_counter(project_id)
 
@@ -443,6 +447,7 @@ class LLMGateway:
         input_tokens: int,
         output_tokens: int,
         source_token_estimate: int | None = None,
+        stage: str = "stage2",
     ) -> None:
         """Публічна перевірка результату (Realtime або Batch) на петлі, роздування та бюджет."""
         self._check_watchdog_after_response(
@@ -452,6 +457,7 @@ class LLMGateway:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             source_token_estimate=source_token_estimate,
+            stage=stage,
         )
 
     def record_parsing_failure(
@@ -629,6 +635,15 @@ class LLMGateway:
             model_name=model_name,
         )
 
+    @staticmethod
+    def _resolve_ratio_min_output_tokens(stage: str, baseline_tokens: int) -> int:
+        """Повертає мінімальний поріг output_tokens перед перевіркою кратності роздування."""
+        if stage in {"stage1", "supervisor_audit"}:
+            return MIN_STAGE1_OUTPUT_TOKENS_FOR_RATIO_CHECK
+        if baseline_tokens < SHORT_CHAPTER_BASELINE_TOKENS:
+            return MIN_SHORT_CHAPTER_OUTPUT_TOKENS
+        return MIN_OUTPUT_TOKENS_FOR_RATIO_CHECK
+
     def _check_watchdog_after_response(
         self,
         *,
@@ -638,6 +653,7 @@ class LLMGateway:
         input_tokens: int,
         output_tokens: int,
         source_token_estimate: int | None = None,
+        stage: str = "stage2",
     ) -> None:
         """Перевіряє відповідь на петлі генерації, роздування та перевищення бюджету."""
         ratio_limit = self._settings.circuit_breaker_output_ratio_limit
@@ -646,9 +662,10 @@ class LLMGateway:
             if source_token_estimate is not None and source_token_estimate > 0
             else input_tokens
         )
+        min_output_tokens = self._resolve_ratio_min_output_tokens(stage, baseline_tokens)
         if (
             baseline_tokens > 0
-            and output_tokens >= MIN_OUTPUT_TOKENS_FOR_RATIO_CHECK
+            and output_tokens >= min_output_tokens
             and output_tokens > baseline_tokens * ratio_limit
         ):
             self._trip_circuit_breaker(
