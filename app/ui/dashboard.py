@@ -10,6 +10,7 @@ from typing import Any, Literal
 from nicegui import ui
 
 from app.core.exceptions import AmalgamError, CircuitBreakerError, SafetyRefusalError
+from app.db.models import ChapterStatus
 from app.services.workspace_service import (
     ChapterSummaryDTO,
     PresetDTO,
@@ -20,6 +21,7 @@ from app.services.workspace_service import (
 )
 from app.ui.theme import (
     build_page_shell,
+    clear_pinned_project_if_matches,
     render_circuit_breaker_banner,
     render_empty_state,
     status_badge_meta,
@@ -465,22 +467,37 @@ def _render_stat_box(*, label: str, value: str, hint: str) -> None:
         ui.label(hint).classes("text-xs text-[var(--amalgam-text-muted)]")
 
 
+def _summarize_chapters_caption(chapters: list[ChapterSummaryDTO]) -> str:
+    """Формує коротке зведення статусів глав для згорнутого списку."""
+    edited_count = sum(1 for ch in chapters if ch.status == ChapterStatus.EDITED)
+    draft_count = sum(1 for ch in chapters if ch.status == ChapterStatus.TRANSLATED)
+    error_count = sum(1 for ch in chapters if ch.status == ChapterStatus.ERROR)
+    return (
+        f"Редаговано: {edited_count} · "
+        f"Чорновиків: {draft_count} · "
+        f"Помилок: {error_count}"
+    )
+
+
 def _render_chapter_row(project_id: int, chapter: ChapterSummaryDTO) -> None:
-    """Рендерить рядок глави зі статусом, блокуванням ручної правки та посиланням."""
+    """Рендерить компактний однорядковий елемент глави з переходом до читалки."""
     status_label, status_icon, status_cls = status_badge_meta(chapter.status)
     reader_url = f"/project/{project_id}/reader/{chapter.id}"
     chapter_title = chapter.title or "Без назви"
     row_cls = (
-        "w-full items-center justify-between gap-3 flex-wrap px-4 py-3 rounded-lg "
-        "bg-[var(--amalgam-surface)] border border-[var(--amalgam-border-subtle)]"
+        "w-full items-center justify-between gap-2 flex-nowrap px-3 py-1.5 rounded-md "
+        "bg-[var(--amalgam-surface-alt)] border border-[var(--amalgam-border-subtle)] text-sm"
     )
     with ui.row().classes(row_cls):
-        with ui.row().classes("items-center gap-2 flex-1 min-w-[220px]"):
+        with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-nowrap"):
+            ui.label(f"#{chapter.chapter_number}").classes(
+                "font-mono text-xs text-[var(--amalgam-text-muted)] shrink-0 min-w-[34px]"
+            )
             ui.link(
-                f"Глава {chapter.chapter_number}. {chapter_title}",
+                chapter_title,
                 target=reader_url,
-            ).classes("font-semibold text-base no-underline text-current hover:underline")
-        with ui.row().classes("items-center gap-2 flex-wrap"):
+            ).classes("truncate text-sm font-medium no-underline text-current hover:underline")
+        with ui.row().classes("items-center gap-2 shrink-0 flex-nowrap"):
             _render_badge(icon=status_icon, text=status_label, badge_cls=status_cls)
             if chapter.is_manually_edited:
                 _render_badge(
@@ -489,10 +506,13 @@ def _render_chapter_row(project_id: int, chapter: ChapterSummaryDTO) -> None:
                     badge_cls="amalgam-badge-translated",
                 )
             ui.label(f"{chapter.char_count:,} симв.").classes(
-                "text-sm text-[var(--amalgam-text-muted)]"
+                "text-xs text-[var(--amalgam-text-muted)] whitespace-nowrap"
             )
-            ui.button("Читати", icon="translate", on_click=_navigate_to(reader_url)).props(
-                "flat dense"
+            ui.button(
+                icon="open_in_new",
+                on_click=_navigate_to(reader_url),
+            ).props('flat round dense size=sm aria-label="Відкрити главу"').tooltip(
+                "Відкрити в читалці"
             )
 
 
@@ -548,6 +568,7 @@ async def _render_project_overview_view(service: WorkspaceService, project_id: i
     try:
         initial_card = await asyncio.to_thread(service.get_project_card, project_id)
     except AmalgamError as exc:
+        clear_pinned_project_if_matches(project_id)
         build_page_shell(page_title="Проєкт не знайдено", active_nav="project")
         _render_missing_project_card(str(exc))
         return
@@ -570,7 +591,6 @@ async def _render_project_overview_view(service: WorkspaceService, project_id: i
                     on_unlock=_make_unlock_handler(service, card.id, render_overview.refresh),
                 )
             _render_project_summary_row(card)
-            _render_overview_actions(card.id)
             if chapters:
                 _render_pipeline_controls_section(
                     service,
@@ -845,33 +865,8 @@ def _render_pipeline_controls_section(
         batch_btn.on_click(_submit_batch)
 
 
-def _render_overview_actions(project_id: int) -> None:
-    """Рендерить панель навігаційних кнопок на сторінці огляду проєкту."""
-    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-        ui.button(
-            "Читалка та редактор",
-            icon="translate",
-            on_click=_navigate_to(f"/project/{project_id}/reader"),
-        )
-        ui.button(
-            "Глосарій і хронологія",
-            icon="menu_open",
-            on_click=_navigate_to(f"/project/{project_id}/glossary"),
-        ).props("outline")
-        ui.button(
-            "Імпорт та експорт",
-            icon="upload_file",
-            on_click=_navigate_to(f"/project/{project_id}/import"),
-        ).props("outline")
-        ui.button(
-            "Налаштування",
-            icon="settings",
-            on_click=_navigate_to(f"/project/{project_id}/settings"),
-        ).props("outline")
-
-
 def _render_chapters_section(project_id: int, chapters: list[ChapterSummaryDTO]) -> None:
-    """Рендерить список глав або порожній стан із переходом до імпорту."""
+    """Рендерить компактний згортаний список глав або порожній стан із переходом до імпорту."""
     if not chapters:
         render_empty_state(
             icon="upload_file",
@@ -885,8 +880,16 @@ def _render_chapters_section(project_id: int, chapters: list[ChapterSummaryDTO])
         )
         return
 
-    ui.label(f"Список глав ({len(chapters)})").classes("text-lg font-semibold")
-    with ui.column().classes("w-full gap-2"):
+    with (
+        ui.card().classes("amalgam-card !min-h-0 w-full p-0 overflow-hidden"),
+        ui.expansion(
+            text=f"Список глав ({len(chapters)})",
+            caption=_summarize_chapters_caption(chapters),
+            icon="format_list_numbered",
+            value=False,
+        ).classes("w-full"),
+        ui.column().classes("w-full gap-1 max-h-[380px] overflow-y-auto px-3 pb-3 pt-1"),
+    ):
         for chapter in chapters:
             _render_chapter_row(project_id, chapter)
 

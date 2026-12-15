@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 ThemeMode = Literal["light", "dark", "auto"]
 THEME_STORAGE_KEY: str = "amalgam_theme_mode"
+PINNED_PROJECT_STORAGE_KEY: str = "amalgam_pinned_project"
 THEME_MODE_LABELS: dict[ThemeMode, str] = {
     "light": "Світла",
     "dark": "Темна",
@@ -322,6 +323,49 @@ def set_saved_theme_mode(mode: str) -> ThemeMode:
     return normalized
 
 
+def get_pinned_project() -> tuple[int, str] | None:
+    """Повертає збережений (project_id, title) закріпленого проєкту або None."""
+    raw = app.storage.general.get(PINNED_PROJECT_STORAGE_KEY)
+    if not isinstance(raw, dict):
+        return None
+    raw_id = raw.get("id")
+    if isinstance(raw_id, bool):
+        return None
+    try:
+        project_id = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if project_id <= 0:
+        return None
+    title = str(raw.get("title") or "").strip()
+    if not title:
+        title = f"Проєкт #{project_id}"
+    return (project_id, title)
+
+
+def set_pinned_project(project_id: int, project_title: str) -> tuple[int, str]:
+    """Зберігає останній відкритий проєкт як закріплений у бічній панелі."""
+    normalized_id = int(project_id)
+    cleaned_title = project_title.strip() or f"Проєкт #{normalized_id}"
+    app.storage.general[PINNED_PROJECT_STORAGE_KEY] = {
+        "id": normalized_id,
+        "title": cleaned_title,
+    }
+    return (normalized_id, cleaned_title)
+
+
+def clear_pinned_project() -> None:
+    """Відкріплює поточний закріплений проєкт із локального сховища NiceGUI."""
+    app.storage.general.pop(PINNED_PROJECT_STORAGE_KEY, None)
+
+
+def clear_pinned_project_if_matches(project_id: int) -> None:
+    """Видаляє закріплення, якщо збережений проєкт збігається з project_id (напр., видалений)."""
+    pinned = get_pinned_project()
+    if pinned is not None and pinned[0] == project_id:
+        clear_pinned_project()
+
+
 def theme_mode_to_dark_value(mode: ThemeMode) -> bool | None:
     """Перетворює режим теми на значення ui.dark_mode (True/False/None)."""
     if mode == "dark":
@@ -427,6 +471,23 @@ def build_page_shell(
     controller = ThemeController(dark_mode)
     setattr(dark_mode, _THEME_CONTROLLER_ATTR, controller)
 
+    cleaned_project_title = project_title.strip() if project_title else ""
+    if project_id is not None and cleaned_project_title:
+        sidebar_project: tuple[int, str] | None = set_pinned_project(
+            project_id,
+            cleaned_project_title,
+        )
+    elif project_id is not None:
+        existing_pin = get_pinned_project()
+        fallback_title = (
+            existing_pin[1]
+            if existing_pin is not None and existing_pin[0] == project_id
+            else f"Проєкт #{project_id}"
+        )
+        sidebar_project = (project_id, fallback_title)
+    else:
+        sidebar_project = get_pinned_project()
+
     drawer = ui.left_drawer(bordered=True).classes("amalgam-sidebar p-3 gap-1")
 
     with ui.header(bordered=True).classes("amalgam-header items-center justify-between px-4 py-2"):
@@ -469,51 +530,75 @@ def build_page_shell(
             label="Центр уваги (Супервізор)",
             icon="fact_check",
             target="/supervisor",
-            is_active=(active_nav == "supervisor" and project_id is None),
+            is_active=(active_nav == "supervisor"),
         )
         _render_nav_item(
-            label="Налаштування",
+            label="Налаштування програми",
             icon="settings",
             target="/settings",
             is_active=(active_nav == "settings"),
         )
 
-        if project_id is not None:
-            ui.separator().classes("my-2")
-            ui.label("Поточний проєкт").classes(
-                "text-xs font-semibold uppercase tracking-wider px-2 py-1 "
-                "text-[var(--amalgam-text-muted)]"
-            )
-            _render_nav_item(
-                label="Огляд проєкту",
-                icon="auto_stories",
-                target=f"/project/{project_id}",
-                is_active=(active_nav == "project"),
-            )
-            _render_nav_item(
-                label="Читалка та редактор",
-                icon="translate",
-                target=f"/project/{project_id}/reader",
-                is_active=(active_nav == "reader"),
-            )
-            _render_nav_item(
-                label="Глосарій і хронологія",
-                icon="menu_open",
-                target=f"/project/{project_id}/glossary",
-                is_active=(active_nav == "glossary"),
-            )
-            _render_nav_item(
-                label="Імпорт та експорт",
-                icon="upload_file",
-                target=f"/project/{project_id}/import",
-                is_active=(active_nav == "import"),
-            )
-            _render_nav_item(
-                label="Супервізор проєкту",
-                icon="fact_check",
-                target=f"/project/{project_id}/supervisor",
-                is_active=(active_nav == "supervisor" and project_id is not None),
-            )
+        if sidebar_project is not None:
+            pinned_id, pinned_title = sidebar_project
+            with ui.column().classes("w-full gap-1") as pinned_block:
+                ui.separator().classes("my-2")
+                with ui.row().classes(
+                    "w-full items-center justify-between gap-1 px-2 py-1 flex-nowrap"
+                ):
+                    with ui.column().classes("min-w-0 flex-1 gap-0"):
+                        ui.label("Закріплений проєкт").classes(
+                            "text-[11px] font-semibold uppercase tracking-wider "
+                            "text-[var(--amalgam-text-muted)]"
+                        )
+                        ui.label(pinned_title).classes(
+                            "text-xs font-semibold truncate text-[var(--amalgam-text)]"
+                        ).tooltip(pinned_title)
+
+                    def _unpin_project() -> None:
+                        clear_pinned_project()
+                        if project_id is not None:
+                            ui.navigate.to("/")
+                            return
+                        if not pinned_block.is_deleted:
+                            pinned_block.set_visibility(False)
+                        ui.notify("Проєкт відкріплено з бічної панелі", type="info")
+
+                    ui.button(icon="close", on_click=_unpin_project).props(
+                        'flat round dense size=xs aria-label="Відкріпити проєкт"'
+                    ).tooltip("Відкріпити проєкт")
+
+                is_same_project = project_id == pinned_id
+                _render_nav_item(
+                    label="Огляд проєкту",
+                    icon="auto_stories",
+                    target=f"/project/{pinned_id}",
+                    is_active=(active_nav == "project" and is_same_project),
+                )
+                _render_nav_item(
+                    label="Читалка та редактор",
+                    icon="translate",
+                    target=f"/project/{pinned_id}/reader",
+                    is_active=(active_nav == "reader" and is_same_project),
+                )
+                _render_nav_item(
+                    label="Глосарій і хронологія",
+                    icon="menu_open",
+                    target=f"/project/{pinned_id}/glossary",
+                    is_active=(active_nav == "glossary" and is_same_project),
+                )
+                _render_nav_item(
+                    label="Імпорт та експорт",
+                    icon="upload_file",
+                    target=f"/project/{pinned_id}/import",
+                    is_active=(active_nav == "import" and is_same_project),
+                )
+                _render_nav_item(
+                    label="Налаштування проєкту",
+                    icon="tune",
+                    target=f"/project/{pinned_id}/settings",
+                    is_active=(active_nav == "project_settings" and is_same_project),
+                )
 
     ui.html(html.escape(page_title, quote=True), tag="h1").classes("amalgam-page-title")
     return dark_mode

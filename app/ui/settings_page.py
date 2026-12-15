@@ -25,6 +25,7 @@ from app.ui.theme import (
     ThemeMode,
     apply_theme_mode,
     build_page_shell,
+    clear_pinned_project_if_matches,
     get_saved_theme_mode,
     subscribe_theme_change,
 )
@@ -257,6 +258,11 @@ def _render_project_models_form(
         label="Мовний профіль",
         value=current_preset,
     ).classes("w-full")
+    with ui.row().classes("items-center gap-1 text-xs text-[var(--amalgam-text-muted)]"):
+        ui.label("Створити або змінити мовні профілі можна в")
+        ui.link("Налаштуваннях програми", target="/settings").classes(
+            "text-[var(--amalgam-primary)] underline"
+        )
     autopilot_switch = ui.switch("Автопілот конвеєра", value=card.autopilot_mode)
 
     with ui.row().classes("w-full justify-end pt-1"):
@@ -304,43 +310,15 @@ def _render_project_models_form(
 
 async def _render_project_models_section(
     service: WorkspaceService,
-    project_id: int | None,
+    project_id: int,
 ) -> None:
-    """Секція 2: призначення моделей LLM, профілю та режиму автопілоту."""
+    """Секція налаштувань конкретного проєкту: моделі LLM, профіль та автопілот."""
     with ui.card().classes("amalgam-card !min-h-0 w-full p-5 gap-3"):
         _render_section_heading(icon="tune", title="Призначення моделей та режим проєкту")
-        if project_id is not None:
-            card = await asyncio.to_thread(service.get_project_card, project_id)
-            presets = await asyncio.to_thread(service.list_presets)
-            catalog = await asyncio.to_thread(service.list_available_models)
-            _render_project_models_form(service, card, presets, catalog)
-            return
-
-        cards = await asyncio.to_thread(service.list_project_cards)
-        if not cards:
-            ui.label(
-                "Проєктів ще немає. Створіть перший проєкт на дашборді, "
-                "щоб налаштувати моделі LLM."
-            ).classes("text-sm text-[var(--amalgam-text-muted)]")
-            ui.button("Перейти до дашборду", icon="dashboard", on_click=_navigate_to("/"))
-            return
-
-        project_options = {c.id: c.title for c in cards}
-
-        @ui.refreshable
-        async def render_selected_form(selected_id: int) -> None:
-            card = await asyncio.to_thread(service.get_project_card, selected_id)
-            presets = await asyncio.to_thread(service.list_presets)
-            catalog = await asyncio.to_thread(service.list_available_models)
-            _render_project_models_form(service, card, presets, catalog)
-
-        project_select = ui.select(
-            project_options,
-            label="Виберіть проєкт",
-            value=cards[0].id,
-            on_change=lambda evt: render_selected_form.refresh(int(evt.value)),
-        ).classes("w-full")
-        await render_selected_form(int(project_select.value))
+        card = await asyncio.to_thread(service.get_project_card, project_id)
+        presets = await asyncio.to_thread(service.list_presets)
+        catalog = await asyncio.to_thread(service.list_available_models)
+        _render_project_models_form(service, card, presets, catalog)
 
 
 def _preset_selector_options(presets: list[PresetDTO]) -> dict[str, str]:
@@ -572,38 +550,42 @@ def _render_missing_project_card(message: str) -> None:
         )
 
 
-async def _render_settings_view(service: WorkspaceService, project_id: int | None) -> None:
-    """Спільний рендер сторінки налаштувань і аналітики для глобального та проєктного URL."""
-    project_title: str | None = None
-    if project_id is not None:
-        try:
-            card = await asyncio.to_thread(service.get_project_card, project_id)
-        except AmalgamError as exc:
-            build_page_shell(page_title="Налаштування та аналітика", active_nav="settings")
-            _render_missing_project_card(str(exc))
-            return
-        project_title = card.title
-
+async def _render_app_settings_view(service: WorkspaceService) -> None:
+    """Рендерить глобальні налаштування програми (/settings)."""
     dark_mode = build_page_shell(
-        page_title="Налаштування та аналітика",
+        page_title="Налаштування програми",
         active_nav="settings",
-        project_id=project_id,
-        project_title=project_title,
     )
 
     with ui.column().classes("w-full gap-5"):
         _render_appearance_section(dark_mode)
         await _render_api_keys_section(service)
-
-        @ui.refreshable
-        async def render_project_section() -> None:
-            await _render_project_models_section(service, project_id)
-
-        await render_project_section()
         await _render_preset_editor_section(
             service,
-            on_preset_saved=render_project_section.refresh,
+            on_preset_saved=lambda: None,
         )
+        await _render_usage_analytics_section(service, None)
+
+
+async def _render_project_settings_view(service: WorkspaceService, project_id: int) -> None:
+    """Рендерить налаштування та аналітику конкретного проєкту (/project/{id}/settings)."""
+    try:
+        card = await asyncio.to_thread(service.get_project_card, project_id)
+    except AmalgamError as exc:
+        clear_pinned_project_if_matches(project_id)
+        build_page_shell(page_title="Налаштування проєкту", active_nav="project_settings")
+        _render_missing_project_card(str(exc))
+        return
+
+    build_page_shell(
+        page_title=f"Налаштування проєкту — {card.title}",
+        active_nav="project_settings",
+        project_id=project_id,
+        project_title=card.title,
+    )
+
+    with ui.column().classes("w-full gap-5"):
+        await _render_project_models_section(service, project_id)
         await _render_usage_analytics_section(service, project_id)
 
 
@@ -612,11 +594,11 @@ def register_settings_page(service: WorkspaceService) -> None:
 
     @ui.page("/settings")
     async def global_settings_page() -> None:
-        await _render_settings_view(service, None)
+        await _render_app_settings_view(service)
 
     @ui.page("/project/{project_id}/settings")
     async def project_settings_page(project_id: int) -> None:
-        await _render_settings_view(service, project_id)
+        await _render_project_settings_view(service, project_id)
 
 
 __all__: list[str] = ["register_settings_page"]

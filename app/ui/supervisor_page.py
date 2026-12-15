@@ -20,7 +20,12 @@ from app.services.workspace_service import (
     SystemEventDTO,
     WorkspaceService,
 )
-from app.ui.theme import build_page_shell, render_empty_state
+from app.ui.theme import (
+    build_page_shell,
+    clear_pinned_project_if_matches,
+    get_pinned_project,
+    render_empty_state,
+)
 
 _EVENT_LEVEL_OPTIONS: dict[str, str] = {
     "all": "Усі рівні",
@@ -64,11 +69,25 @@ _ACTIVE_BATCH_STATES: frozenset[str] = frozenset({"submitted", "in_progress"})
 class _SupervisorPageState:
     """Локальний стан сторінки Супервізора та фонових операцій."""
 
+    scope_project_id: int | None = None
     selected_audit_project_id: int | None = None
     use_llm_audit: bool = True
     audit_report: SupervisorAuditReport | None = None
     event_level_filter: str = "all"
     unresolved_only: bool = True
+
+
+def _resolve_initial_audit_project_id(
+    route_project_id: int | None,
+    projects: list[ProjectCardDTO],
+    pinned_project_id: int | None,
+) -> int | None:
+    """Визначає початковий проєкт для глибокого аудиту за маршрутом або закріпленням."""
+    if route_project_id is not None:
+        return route_project_id
+    if pinned_project_id is not None and any(p.id == pinned_project_id for p in projects):
+        return pinned_project_id
+    return projects[0].id if projects else None
 
 
 def _render_badge(*, icon: str, text: str, badge_cls: str) -> None:
@@ -101,6 +120,7 @@ def _bind_dialog_cleanup(dialog: ui.dialog) -> None:
 
 def _render_missing_project(project_id: int, message: str) -> None:
     """Рендерить коректний порожній стан, якщо запитаний проєкт не знайдено."""
+    clear_pinned_project_if_matches(project_id)
     build_page_shell(
         page_title=f"Проєкт #{project_id} не знайдено",
         active_nav="supervisor",
@@ -543,21 +563,21 @@ def _render_audit_project_picker(
     project_id: int | None,
     projects: list[ProjectCardDTO],
     state: _SupervisorPageState,
-) -> None:
+) -> ui.select | None:
     """Рендерить вибір проєкту для аудиту або фіксує поточний проєкт."""
     if project_id is not None:
         state.selected_audit_project_id = project_id
-        return
+        return None
     if not projects:
         ui.label("Створіть проєкт, щоб запускати глибокий аудит.").classes(
             "text-sm text-[var(--amalgam-text-muted)]"
         )
-        return
+        return None
 
     options = {p.id: p.title for p in projects}
     if state.selected_audit_project_id not in options:
         state.selected_audit_project_id = projects[0].id
-    ui.select(
+    return ui.select(
         options=options,
         value=state.selected_audit_project_id,
         label="Проєкт для аудиту",
@@ -575,8 +595,9 @@ def _render_audit_section(
     projects: list[ProjectCardDTO],
     state: _SupervisorPageState,
     refresh_events_and_alerts: Callable[[], Any],
-) -> None:
+) -> ui.select | None:
     """Рендерить секцію глибокого аудиту AI-Супервізора."""
+    audit_project_select: ui.select | None = None
     with ui.card().classes("amalgam-card w-full p-5 gap-4"):
         with ui.row().classes("items-center gap-2"):
             ui.icon("manage_search", size="24px")
@@ -591,7 +612,7 @@ def _render_audit_section(
             )
 
         with ui.row().classes("w-full items-center gap-4 flex-wrap"):
-            _render_audit_project_picker(project_id, projects, state)
+            audit_project_select = _render_audit_project_picker(project_id, projects, state)
             ui.switch(
                 "Використовувати LLM-аудит (якщо налаштована модель)",
                 value=state.use_llm_audit,
@@ -608,6 +629,7 @@ def _render_audit_section(
 
         ui.separator().classes("my-1")
         audit_results_area()
+    return audit_project_select
 
 
 def _render_event_card(
@@ -940,10 +962,10 @@ async def _render_backups_list(
 
 async def _render_batches_card(
     service: WorkspaceService,
-    project_id: int | None,
+    get_project_id: Callable[[], int | None],
     refresh_all: Callable[[], Any],
-) -> None:
-    """Рендерить картку фонових завдань Batch API."""
+) -> Callable[[], Any]:
+    """Рендерить картку фонових завдань Batch API та повертає колбек оновлення списку."""
     with ui.card().classes("amalgam-card flex-1 min-w-[320px] p-5 gap-4"):
         with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
             with ui.row().classes("items-center gap-2"):
@@ -954,7 +976,7 @@ async def _render_batches_card(
             async def batches_area() -> None:
                 await _render_batch_jobs_list(
                     service,
-                    project_id,
+                    get_project_id(),
                     lambda: (batches_area.refresh(), refresh_all()),
                 )
 
@@ -968,6 +990,7 @@ async def _render_batches_card(
             )
 
         await batches_area()
+    return batches_area.refresh
 
 
 async def _render_backups_card(
@@ -1001,13 +1024,42 @@ async def _render_backups_card(
 
 async def _render_background_operations_section(
     service: WorkspaceService,
-    project_id: int | None,
+    get_project_id: Callable[[], int | None],
     refresh_all: Callable[[], Any],
-) -> None:
+) -> Callable[[], Any]:
     """Рендерить секцію фонових операцій: Batch API та WAL-бекапи."""
     with ui.row().classes("w-full gap-6 items-start flex-wrap"):
-        await _render_batches_card(service, project_id, refresh_all)
+        batches_refresh = await _render_batches_card(service, get_project_id, refresh_all)
         await _render_backups_card(service, refresh_all)
+    return batches_refresh
+
+
+def _render_scope_filter_card(
+    projects: list[ProjectCardDTO],
+    state: _SupervisorPageState,
+    on_scope_change: Callable[[int | None], Any],
+) -> None:
+    """Рендерить компактний фільтр проєкту на єдиній сторінці Супервізора."""
+    options: dict[int, str] = {0: "Усі проєкти"}
+    for item in projects:
+        options[item.id] = item.title
+
+    initial_val = state.scope_project_id if state.scope_project_id in options else 0
+    with (
+        ui.card().classes("amalgam-card !min-h-0 w-full p-4"),
+        ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"),
+    ):
+        with ui.row().classes("items-center gap-2"):
+            ui.icon("filter_alt", size="20px")
+            ui.label("Фільтр центру уваги").classes("text-sm font-semibold")
+        ui.select(
+            options=options,
+            value=initial_val,
+            label="Проєкт",
+            on_change=lambda e: on_scope_change(
+                None if e.value in (None, 0, "0") else int(e.value)
+            ),
+        ).classes("min-w-[260px]")
 
 
 async def _render_supervisor_view(service: WorkspaceService, project_id: int | None) -> None:
@@ -1032,34 +1084,70 @@ async def _render_supervisor_view(service: WorkspaceService, project_id: int | N
         project_title=project.title if project is not None else None,
     )
 
-    state = _SupervisorPageState(selected_audit_project_id=project_id)
     projects = [] if project_id is not None else await asyncio.to_thread(service.list_project_cards)
+    pinned = get_pinned_project()
+    state = _SupervisorPageState(
+        scope_project_id=project_id,
+        selected_audit_project_id=_resolve_initial_audit_project_id(
+            project_id,
+            projects,
+            pinned[0] if pinned is not None else None,
+        ),
+    )
+
+    batches_refresh_holder: list[Callable[[], Any]] = []
+    audit_select_holder: list[ui.select | None] = [None]
 
     @ui.refreshable
     async def critical_area() -> None:
-        await _render_critical_alerts_list(service, project_id, refresh_events_and_alerts)
+        await _render_critical_alerts_list(
+            service, state.scope_project_id, refresh_events_and_alerts
+        )
 
     @ui.refreshable
     async def events_area() -> None:
-        await _render_events_list(service, project_id, state, refresh_events_and_alerts)
+        await _render_events_list(
+            service, state.scope_project_id, state, refresh_events_and_alerts
+        )
 
     def refresh_events_and_alerts() -> None:
         critical_area.refresh()
         events_area.refresh()
 
+    def _on_scope_change(selected_scope: int | None) -> None:
+        state.scope_project_id = selected_scope
+        if selected_scope is not None:
+            state.selected_audit_project_id = selected_scope
+            audit_select = audit_select_holder[0]
+            if audit_select is not None and not audit_select.is_deleted:
+                audit_select.set_value(selected_scope)
+        critical_area.refresh()
+        events_area.refresh()
+        for refresh_batches in batches_refresh_holder:
+            refresh_batches()
+
     with ui.column().classes("w-full max-w-6xl gap-6"):
+        if project_id is None and projects:
+            _render_scope_filter_card(projects, state, _on_scope_change)
+
         with ui.card().classes("amalgam-card w-full p-5 gap-4"):
             with ui.row().classes("items-center gap-2"):
                 ui.icon("error", size="24px")
                 ui.html("Критичні сповіщення", tag="h2").classes("text-lg font-semibold m-0")
             await critical_area()
 
-        _render_audit_section(service, project_id, projects, state, refresh_events_and_alerts)
-        await _render_events_section(
-            service, project_id, state, events_area, refresh_events_and_alerts
+        audit_select_holder[0] = _render_audit_section(
+            service, project_id, projects, state, refresh_events_and_alerts
         )
-        await _render_background_operations_section(
-            service, project_id, refresh_events_and_alerts
+        await _render_events_section(
+            service, state.scope_project_id, state, events_area, refresh_events_and_alerts
+        )
+        batches_refresh_holder.append(
+            await _render_background_operations_section(
+                service,
+                lambda: state.scope_project_id,
+                refresh_events_and_alerts,
+            )
         )
 
 

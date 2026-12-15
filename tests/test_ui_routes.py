@@ -23,13 +23,16 @@ from app.db.session import create_db_engine, init_db
 from app.services.workspace_service import (
     ChapterStageFileDTO,
     ChapterSummaryDTO,
+    ProjectCardDTO,
     SupervisorFinding,
     WorkspaceService,
 )
+from app.ui import dashboard as dashboard_module
 from app.ui import glossary_page as glossary_page_module
 from app.ui import import_export as import_export_module
 from app.ui import reader as reader_module
 from app.ui import supervisor_page as supervisor_page_module
+from app.ui import theme as theme_module
 from app.ui.router import (
     DEFAULT_WINDOW_SIZE,
     MIN_WINDOW_SIZE,
@@ -394,3 +397,134 @@ def test_reader_stage_matrix_filtering_and_file_stat_helpers() -> None:
         word_count=2,
     )
     assert reader_module._format_stage_file_stats(stage_dto) == "12 симв. · 2 слів"
+
+
+def test_pinned_project_persistence_helpers() -> None:
+    previous = theme_module.get_pinned_project()
+    try:
+        theme_module.clear_pinned_project()
+        assert theme_module.get_pinned_project() is None
+
+        pinned = theme_module.set_pinned_project(7, "  Тестова книга  ")
+        assert pinned == (7, "Тестова книга")
+        assert theme_module.get_pinned_project() == (7, "Тестова книга")
+
+        theme_module.clear_pinned_project_if_matches(99)
+        assert theme_module.get_pinned_project() == (7, "Тестова книга")
+
+        theme_module.clear_pinned_project_if_matches(7)
+        assert theme_module.get_pinned_project() is None
+
+        # Некоректні значення у сховищі безпечно ігноруються
+        storage = nicegui_app.storage.general
+        pin_key = theme_module.PINNED_PROJECT_STORAGE_KEY
+        storage[pin_key] = "corrupted"
+        assert theme_module.get_pinned_project() is None
+
+        storage[pin_key] = {"id": True, "title": "X"}
+        assert theme_module.get_pinned_project() is None
+
+        storage[pin_key] = {"id": 0, "title": "X"}
+        assert theme_module.get_pinned_project() is None
+
+        storage[pin_key] = {"id": 4, "title": ""}
+        assert theme_module.get_pinned_project() == (4, "Проєкт #4")
+    finally:
+        if previous is None:
+            theme_module.clear_pinned_project()
+        else:
+            theme_module.set_pinned_project(previous[0], previous[1])
+
+
+def test_dashboard_summarize_chapters_caption() -> None:
+    now = datetime.now(UTC)
+    chapters = [
+        ChapterSummaryDTO(
+            id=1,
+            project_id=1,
+            chapter_number=1,
+            title="Глава 1",
+            status=ChapterStatus.EDITED,
+            is_manually_edited=False,
+            has_draft=True,
+            has_final=True,
+            char_count=100,
+            updated_at=now,
+        ),
+        ChapterSummaryDTO(
+            id=2,
+            project_id=1,
+            chapter_number=2,
+            title="Глава 2",
+            status=ChapterStatus.TRANSLATED,
+            is_manually_edited=False,
+            has_draft=True,
+            has_final=False,
+            char_count=100,
+            updated_at=now,
+        ),
+        ChapterSummaryDTO(
+            id=3,
+            project_id=1,
+            chapter_number=3,
+            title="Глава 3",
+            status=ChapterStatus.ERROR,
+            is_manually_edited=False,
+            has_draft=False,
+            has_final=False,
+            char_count=100,
+            updated_at=now,
+        ),
+        ChapterSummaryDTO(
+            id=4,
+            project_id=1,
+            chapter_number=4,
+            title="Глава 4",
+            status=ChapterStatus.NEW,
+            is_manually_edited=False,
+            has_draft=False,
+            has_final=False,
+            char_count=100,
+            updated_at=now,
+        ),
+    ]
+    assert (
+        dashboard_module._summarize_chapters_caption(chapters)
+        == "Редаговано: 1 · Чорновиків: 1 · Помилок: 1"
+    )
+
+
+def _make_project_card(project_id: int, title: str) -> ProjectCardDTO:
+    return ProjectCardDTO(
+        id=project_id,
+        title=title,
+        author="",
+        description="",
+        language_preset_id=None,
+        preset_name="Базовий",
+        autopilot_mode=False,
+        stage1_model="gemini/gemini-3.5-flash-lite",
+        stage2_model="gemini/gemini-3.5-flash-lite",
+        stage3_model="gemini/gemini-3.5-flash-lite",
+        supervisor_model="gemini/gemini-3.5-flash-lite",
+        circuit_breaker_tripped=False,
+        total_chapters=0,
+        edited_chapters=0,
+        translated_chapters=0,
+        error_chapters=0,
+        progress_ratio=0.0,
+        active_batches=0,
+        total_cost_usd=0.0,
+        total_input_tokens=0,
+        total_cached_tokens=0,
+        total_output_tokens=0,
+        unresolved_critical_events=0,
+    )
+
+
+def test_supervisor_resolve_initial_audit_project_id() -> None:
+    cards = [_make_project_card(10, "Книга A"), _make_project_card(20, "Книга B")]
+    assert supervisor_page_module._resolve_initial_audit_project_id(20, cards, 10) == 20
+    assert supervisor_page_module._resolve_initial_audit_project_id(None, cards, 20) == 20
+    assert supervisor_page_module._resolve_initial_audit_project_id(None, cards, 999) == 10
+    assert supervisor_page_module._resolve_initial_audit_project_id(None, [], 20) is None
