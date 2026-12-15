@@ -29,6 +29,18 @@ _NON_CHAT_OPENAI_KEYWORDS: tuple[str, ...] = (
     "transcribe",
     "image",
 )
+_NON_TEXT_GEMINI_KEYWORDS: tuple[str, ...] = (
+    "-tts",
+    "-image",
+    "transcribe",
+    "lyria",
+    "nano-banana",
+    "computer-use",
+    "deep-research",
+    "robotics",
+    "embedding",
+    "-live",
+)
 _PROVIDER_LABELS: dict[str, str] = {
     "gemini": "Gemini",
     "openai": "OpenAI",
@@ -295,6 +307,9 @@ class ModelCatalogService:
                     raw_name = str(raw_item.get("name") or "").strip()
                     short_name = raw_name.removeprefix("models/").strip()
                     if not short_name:
+                        continue
+                    lowered_name = short_name.lower()
+                    if any(keyword in lowered_name for keyword in _NON_TEXT_GEMINI_KEYWORDS):
                         continue
                     display_name = str(raw_item.get("displayName") or short_name).strip()
                     models.append(

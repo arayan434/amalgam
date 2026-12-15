@@ -49,6 +49,16 @@ def test_gemini_pagination_header_auth_and_filtering(tmp_data_dir: Path) -> None
                                 "displayName": "Embedding 004",
                                 "supportedGenerationMethods": ["embedContent"],
                             },
+                            {
+                                "name": "models/gemini-2.5-flash-preview-tts",
+                                "displayName": "Gemini 2.5 Flash TTS",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                            {
+                                "name": "models/lyria-3.5",
+                                "displayName": "Lyria 3.5",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
                         ],
                         "nextPageToken": "page-2",
                     }

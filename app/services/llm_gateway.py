@@ -561,12 +561,14 @@ class LLMGateway:
                         finish_reason="content_policy_violation",
                     )
 
+                safe_exc = _redact_sensitive_text(str(exc), secret_value)[:400]
                 logger.warning(
-                    "Збій виклику LLM (спроба %d/%d, project_id=%d): %s",
+                    "Збій виклику LLM (спроба %d/%d, project_id=%d): %s — %s",
                     attempt,
                     max_attempts,
                     project_id,
                     type(exc).__name__,
+                    safe_exc,
                 )
                 if _is_non_retryable_error(exc):
                     break
