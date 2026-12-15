@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from app.services.workspace_service import BookExportSummaryDTO, WorkspaceServic
 from app.ui.theme import build_page_shell, render_empty_state
 
 MAX_UPLOAD_BYTES: int = 50 * 1024 * 1024
+MAX_UPLOAD_SIZE_BYTES: int = MAX_UPLOAD_BYTES
 SUPPORTED_IMPORT_EXTENSIONS: frozenset[str] = frozenset({".txt", ".md", ".fb2", ".epub"})
 EXPORT_FORMAT_OPTIONS: dict[str, str] = {
     "epub": "EPUB (електронна книга)",
@@ -191,6 +193,47 @@ def _render_export_stats_card(summary: BookExportSummaryDTO) -> None:
             _render_stat_tile("Виносок", str(summary.footnote_count))
 
 
+async def _read_upload_bytes_bounded(
+    upload_file: Any,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+) -> bytes:
+    """Перевіряє розмір завантаження до повного читання в ОЗП і читає обмеженими чанками."""
+    size_attr = getattr(upload_file, "size", None)
+    if callable(size_attr):
+        declared_size = size_attr()
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+    elif isinstance(size_attr, int) and size_attr > max_bytes:
+        raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+
+    content_stream = getattr(upload_file, "content", None)
+    if (
+        content_stream is not None
+        and hasattr(content_stream, "seek")
+        and hasattr(content_stream, "tell")
+    ):
+        current_pos = content_stream.tell()
+        content_stream.seek(0, os.SEEK_END)
+        stream_size = content_stream.tell()
+        content_stream.seek(current_pos)
+        if stream_size > max_bytes:
+            raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+
+    iterate_fn = getattr(upload_file, "iterate", None)
+    if callable(iterate_fn):
+        buffer = bytearray()
+        async for chunk in iterate_fn(chunk_size=1024 * 1024):
+            buffer.extend(chunk)
+            if len(buffer) > max_bytes:
+                raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+        return bytes(buffer)
+
+    payload = await upload_file.read()
+    if len(payload) > max_bytes:
+        raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+    return bytes(payload)
+
+
 async def _handle_upload_event(
     event: events.UploadEventArguments,
     state: _ImportExportPageState,
@@ -200,9 +243,7 @@ async def _handle_upload_event(
     """Зчитує та валідує завантажений файл у пам'ять сторінки."""
     try:
         safe_name = _sanitize_upload_filename(event.file.name)
-        payload = await event.file.read()
-        if len(payload) > MAX_UPLOAD_BYTES:
-            raise AmalgamError("Розмір файлу перевищує максимально допустимі 50 МБ.")
+        payload = await _read_upload_bytes_bounded(event.file, MAX_UPLOAD_BYTES)
     except AmalgamError as exc:
         ui.notify(str(exc), type="negative")
         return
@@ -518,10 +559,10 @@ def _render_export_section(
         render_export_summary()
 
 
-def _render_io_page(service: WorkspaceService, project_id: int) -> None:
+async def _render_io_page(service: WorkspaceService, project_id: int) -> None:
     """Будує сторінку імпорту та експорту для конкретного проєкту."""
     try:
-        project = service.get_project_card(project_id)
+        project = await asyncio.to_thread(service.get_project_card, project_id)
     except AmalgamError as exc:
         _render_missing_project(project_id, str(exc))
         return
@@ -561,9 +602,9 @@ def register_import_export_page(service: WorkspaceService) -> None:
     """Реєструє маршрути сторінки імпорту та експорту в NiceGUI."""
 
     @ui.page("/project/{project_id}/import")
-    def _project_import_page(project_id: int) -> None:
-        _render_io_page(service, project_id)
+    async def _project_import_page(project_id: int) -> None:
+        await _render_io_page(service, project_id)
 
     @ui.page("/project/{project_id}/io")
-    def _project_io_page(project_id: int) -> None:
-        _render_io_page(service, project_id)
+    async def _project_io_page(project_id: int) -> None:
+        await _render_io_page(service, project_id)

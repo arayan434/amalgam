@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import threading
+from pathlib import Path
 from typing import Any
 
 import pystray
 import pytest
+from nicegui import app as nicegui_app
+from nicegui import ui
 from PIL import Image
 
+import main as main_module
+from app.core.config import Settings
+from app.db.session import create_db_engine, init_db
+from app.db.session import reset_default_engine as real_reset_default_engine
+from app.services.workspace_service import WorkspaceService
+from app.ui import router as router_module
+from app.ui import theme as theme_module
 from app.ui.tray import AmalgamTrayApp, create_tray_icon_image, run_desktop_runtime
 
 
@@ -270,3 +281,221 @@ def test_run_desktop_runtime_stops_scheduler_when_tray_raises() -> None:
         )
 
     assert stopped is True
+
+
+def test_tray_app_stop_idempotent_and_exit_safe_without_running_server() -> None:
+    stop_calls: list[str] = []
+
+    class CountingFakeIcon(FakeTrayIcon):
+        def stop(self) -> None:
+            stop_calls.append("stop")
+            super().stop()
+
+    tray_app = AmalgamTrayApp(
+        app_url="http://127.0.0.1:8080",
+        on_exit=nicegui_app.shutdown,
+        icon_factory=CountingFakeIcon,
+    )
+    # Виклик stop() до run() безпечний
+    tray_app.stop()
+    assert stop_calls == []
+
+    tray_app.run()
+    # Виклик Вихід, коли Server.instance is None, не падає і зупиняє іконку лише раз
+    tray_app._handle_exit()
+    tray_app.stop()
+    assert stop_calls == ["stop"]
+
+
+def test_theme_css_tokens_and_controller_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ".amalgam-badge-info" in theme_module.AMALGAM_THEME_CSS
+    assert "text-decoration: underline;" in theme_module.AMALGAM_THEME_CSS
+
+    fake_general_storage: dict[str, Any] = {}
+
+    class _FakeStorage:
+        general = fake_general_storage
+
+    monkeypatch.setattr(theme_module.app, "storage", _FakeStorage())
+
+    class _FakeDarkMode:
+        def __init__(self, value: bool | None = False) -> None:
+            self.value = value
+
+        def set_value(self, value: bool | None) -> None:
+            self.value = value
+
+    fake_dark: Any = _FakeDarkMode(value=False)
+    controller = theme_module.ThemeController(fake_dark)
+    setattr(fake_dark, theme_module._THEME_CONTROLLER_ATTR, controller)
+
+    assert theme_module.get_theme_controller(None) is None
+    assert theme_module.get_theme_controller(fake_dark) is controller
+
+    seen_a: list[theme_module.ThemeMode] = []
+    seen_b: list[theme_module.ThemeMode] = []
+
+    def _failing_subscriber(_mode: theme_module.ThemeMode) -> None:
+        raise RuntimeError("boom")
+
+    theme_module.subscribe_theme_change(fake_dark, seen_a.append)
+    theme_module.subscribe_theme_change(fake_dark, _failing_subscriber)
+    theme_module.subscribe_theme_change(fake_dark, seen_b.append)
+
+    theme_module.apply_theme_mode("dark", dark_mode=fake_dark)
+    assert fake_dark.value is True
+    assert theme_module.get_saved_theme_mode() == "dark"
+    assert seen_a == ["dark"]
+    assert seen_b == ["dark"]
+
+    toggled = controller.toggle()
+    assert toggled == "light"
+    assert fake_dark.value is False
+    assert seen_a == ["dark", "light"]
+    assert seen_b == ["dark", "light"]
+
+
+def test_run_web_ui_sets_storage_path_optional_port_and_deduplicates_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_runs: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(ui, "run", lambda **kwargs: captured_runs.append(kwargs))
+    monkeypatch.setattr(router_module, "register_all_pages", lambda service=None: service)
+    monkeypatch.delenv("NICEGUI_STORAGE_PATH", raising=False)
+    monkeypatch.setattr(router_module.Storage, "path", router_module.Storage.path)
+
+    original_handlers = list(getattr(nicegui_app, "_shutdown_handlers", []))
+    monkeypatch.setattr(nicegui_app, "_shutdown_handlers", list(original_handlers))
+    monkeypatch.setattr(router_module, "_REGISTERED_SHUTDOWN_HANDLER", None)
+
+    def _shutdown_one() -> None:
+        return None
+
+    def _shutdown_two() -> None:
+        return None
+
+    storage_dir = tmp_path / "nicegui_data"
+    router_module.run_web_ui(
+        host="127.0.0.1",
+        port=None,
+        native=True,
+        storage_path=storage_dir,
+        on_shutdown=_shutdown_one,
+    )
+    assert os.environ["NICEGUI_STORAGE_PATH"] == str(storage_dir.resolve())
+    assert storage_dir.is_dir()
+    assert captured_runs[-1]["port"] is None
+    assert captured_runs[-1]["native"] is True
+    assert nicegui_app._shutdown_handlers.count(_shutdown_one) == 1
+
+    router_module.run_web_ui(
+        host="127.0.0.1",
+        port=8088,
+        native=False,
+        storage_path=storage_dir,
+        on_shutdown=_shutdown_two,
+    )
+    assert _shutdown_one not in nicegui_app._shutdown_handlers
+    assert nicegui_app._shutdown_handlers.count(_shutdown_two) == 1
+    assert captured_runs[-1]["port"] == 8088
+    assert captured_runs[-1]["native"] is False
+
+
+def test_main_modes_share_workspace_service_and_shutdown_cleanly(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_data_dir, app_host="127.0.0.1", app_port=8123)
+    engine = create_db_engine(settings.db_path)
+    init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+    engine.dispose()
+
+    reset_calls: list[str] = []
+    run_web_ui_calls: list[dict[str, Any]] = []
+    logging_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "init_db", lambda settings=None: None)
+    monkeypatch.setattr(main_module, "reset_default_engine", lambda: reset_calls.append("reset"))
+    monkeypatch.setattr(
+        main_module.logging,
+        "basicConfig",
+        lambda **kwargs: logging_calls.append(kwargs),
+    )
+
+    class _FakeScheduler:
+        def __init__(self, *, poll_batches_fn: Any, backup_db_fn: Any) -> None:
+            self.poll_batches_fn = poll_batches_fn
+            self.backup_db_fn = backup_db_fn
+            self.started = False
+            self.shutdown_calls = 0
+
+        def start(self) -> None:
+            self.started = True
+
+        def shutdown(self, *, wait: bool = False) -> None:
+            del wait
+            self.shutdown_calls += 1
+
+    created_schedulers: list[_FakeScheduler] = []
+
+    def _fake_scheduler_cls(**kwargs: Any) -> _FakeScheduler:
+        sched = _FakeScheduler(**kwargs)
+        created_schedulers.append(sched)
+        return sched
+
+    monkeypatch.setattr(main_module, "AmalgamScheduler", _fake_scheduler_cls)
+    monkeypatch.setattr(
+        main_module,
+        "run_web_ui",
+        lambda **kwargs: run_web_ui_calls.append(kwargs),
+    )
+
+    try:
+        # 1. --init-only налаштовує логування та скидає engine
+        main_module.main(["--init-only"])
+        assert len(logging_calls) == 1
+        assert reset_calls == ["reset"]
+
+        # 2. Native режим передає port=None і спільний WorkspaceService
+        main_module._run_native_mode(settings, window_size=(1280, 860))
+        native_call = run_web_ui_calls[-1]
+        assert native_call["port"] is None
+        assert native_call["native"] is True
+        assert isinstance(native_call["service"], WorkspaceService)
+        assert created_schedulers[-1].poll_batches_fn.__self__ is native_call["service"]
+        assert created_schedulers[-1].backup_db_fn.__self__ is native_call["service"]
+        assert created_schedulers[-1].shutdown_calls >= 1
+
+        # 3. Tray режим передає on_exit=nicegui_app.shutdown і спільний WorkspaceService
+        captured_tray_kwargs: list[dict[str, Any]] = []
+
+        class _CapturingTrayApp(AmalgamTrayApp):
+            def __init__(self, **kwargs: Any) -> None:
+                captured_tray_kwargs.append(kwargs)
+                super().__init__(icon_factory=FakeTrayIcon, **kwargs)
+
+            def run(self, *, detached: bool = False) -> None:
+                del detached
+                return None
+
+        monkeypatch.setattr(main_module, "AmalgamTrayApp", _CapturingTrayApp)
+        main_module._run_tray_mode(settings)
+
+        tray_call = run_web_ui_calls[-1]
+        assert tray_call["port"] == 8123
+        assert tray_call["native"] is False
+        assert isinstance(tray_call["service"], WorkspaceService)
+        assert captured_tray_kwargs[-1]["on_exit"] == nicegui_app.shutdown
+        assert created_schedulers[-1].poll_batches_fn.__self__ is tray_call["service"]
+        assert created_schedulers[-1].backup_db_fn.__self__ is tray_call["service"]
+        assert created_schedulers[-1].shutdown_calls >= 1
+        assert len(reset_calls) >= 3
+    finally:
+        for call in run_web_ui_calls:
+            svc = call.get("service")
+            if isinstance(svc, WorkspaceService):
+                svc._engine.dispose()
+        real_reset_default_engine()

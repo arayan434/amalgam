@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import inspect
+import io
+from collections.abc import AsyncIterator, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +16,13 @@ from nicegui import ui
 
 import main as main_module
 from app.core.config import Settings
+from app.core.exceptions import AmalgamError
+from app.db.models import GlossaryStatus
 from app.db.session import create_db_engine, init_db
-from app.services.workspace_service import WorkspaceService
+from app.services.workspace_service import SupervisorFinding, WorkspaceService
+from app.ui import glossary_page as glossary_page_module
+from app.ui import import_export as import_export_module
+from app.ui import supervisor_page as supervisor_page_module
 from app.ui.router import (
     DEFAULT_WINDOW_SIZE,
     MIN_WINDOW_SIZE,
@@ -104,6 +113,18 @@ def test_register_all_pages_registers_expected_routes(tmp_data_dir: Path) -> Non
             "/project/{project_id}/supervisor",
         }
         assert expected_paths.issubset(registered_paths)
+
+        glossary_routes = [
+            route
+            for route in nicegui_app.routes
+            if getattr(route, "path", "") == "/project/{project_id}/glossary"
+        ]
+        assert glossary_routes
+        glossary_endpoint = getattr(glossary_routes[-1], "endpoint", None)
+        assert callable(glossary_endpoint)
+        glossary_sig = inspect.signature(glossary_endpoint)
+        assert "term_id" in glossary_sig.parameters
+        assert glossary_sig.parameters["term_id"].default is None
     finally:
         engine.dispose()
 
@@ -155,3 +176,157 @@ def test_main_cli_defaults_to_native_window_and_supports_init_only() -> None:
 
     init_args = main_module._parse_args(["--init-only"])
     assert init_args.init_only is True
+
+
+def _drive_coro(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Кроково виконує корутину без створення системного event loop."""
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
+def test_import_export_pre_read_upload_size_check_and_bounded_stream() -> None:
+    class _OversizedFile:
+        name = "too_big.txt"
+
+        def size(self) -> int:
+            return import_export_module.MAX_UPLOAD_BYTES + 1
+
+        async def read(self) -> bytes:
+            raise AssertionError("read() не повинен викликатися для занадто великого файлу")
+
+        def iterate(self, *, chunk_size: int = 1024) -> AsyncIterator[bytes]:
+            raise AssertionError("iterate() не повинен викликатися для занадто великого файлу")
+
+    with pytest.raises(AmalgamError, match="50 МБ"):
+        _drive_coro(import_export_module._read_upload_bytes_bounded(_OversizedFile()))
+
+    class _OversizedStreamFile:
+        name = "stream.txt"
+        content = io.BytesIO(b"x" * 64)
+
+        async def read(self) -> bytes:
+            raise AssertionError("read() не повинен викликатися при перевищенні stream size")
+
+    with pytest.raises(AmalgamError, match="50 МБ"):
+        _drive_coro(
+            import_export_module._read_upload_bytes_bounded(
+                _OversizedStreamFile(),
+                max_bytes=32,
+            )
+        )
+
+    class _SpoofedSizeStreamFile:
+        name = "spoofed.txt"
+
+        def size(self) -> int:
+            return 4
+
+        def iterate(self, *, chunk_size: int = 1024) -> AsyncIterator[bytes]:
+            async def _gen() -> AsyncIterator[bytes]:
+                yield b"1234567890"
+                yield b"1234567890"
+
+            return _gen()
+
+    with pytest.raises(AmalgamError, match="50 МБ"):
+        _drive_coro(
+            import_export_module._read_upload_bytes_bounded(
+                _SpoofedSizeStreamFile(),
+                max_bytes=16,
+            )
+        )
+
+    class _ValidStreamFile:
+        name = "book.txt"
+
+        def size(self) -> int:
+            return 10
+
+        def iterate(self, *, chunk_size: int = 1024) -> AsyncIterator[bytes]:
+            async def _gen() -> AsyncIterator[bytes]:
+                yield b"hello "
+                yield b"book"
+
+            return _gen()
+
+    payload = _drive_coro(
+        import_export_module._read_upload_bytes_bounded(
+            _ValidStreamFile(),
+            max_bytes=64,
+        )
+    )
+    assert payload == b"hello book"
+
+
+def test_import_export_sanitize_upload_filename() -> None:
+    assert import_export_module._sanitize_upload_filename("dir/novel.epub") == "novel.epub"
+    with pytest.raises(AmalgamError):
+        import_export_module._sanitize_upload_filename("malware.exe")
+    with pytest.raises(AmalgamError):
+        import_export_module._sanitize_upload_filename("..")
+
+
+def test_supervisor_finding_deep_link_building() -> None:
+    explicit = SupervisorFinding(
+        category="test",
+        severity="warning",
+        title="Explicit",
+        summary="Details",
+        deep_link="/project/3/reader/7?paragraph=4",
+    )
+    assert supervisor_page_module._build_finding_deep_link(3, explicit) == (
+        "/project/3/reader/7?paragraph=4"
+    )
+
+    term_finding = SupervisorFinding(
+        category="glossary",
+        severity="warning",
+        title="Pending term",
+        summary="Confirm term",
+        suggested_action="confirm_term",
+        term_id=19,
+    )
+    assert supervisor_page_module._build_finding_deep_link(3, term_finding) == (
+        "/project/3/glossary?term_id=19"
+    )
+
+    reedit_finding = SupervisorFinding(
+        category="translation",
+        severity="critical",
+        title="Bad paragraph",
+        summary="Fix style",
+        suggested_action="targeted_reedit",
+        chapter_id=12,
+        paragraph_index=5,
+    )
+    assert supervisor_page_module._build_finding_deep_link(3, reedit_finding) == (
+        "/project/3/reader/12?paragraph=5"
+    )
+
+
+def test_glossary_helpers_and_async_offload_contracts() -> None:
+    assert glossary_page_module._parse_aliases_csv(" Сатору , , Сенсей ") == [
+        "Сатору",
+        "Сенсей",
+    ]
+    assert glossary_page_module._parse_status_filter("all") is None
+    assert glossary_page_module._parse_status_filter("confirmed") == GlossaryStatus.CONFIRMED
+    assert (
+        glossary_page_module._parse_status_filter("pending_review")
+        == GlossaryStatus.PENDING_REVIEW
+    )
+
+    assert asyncio.iscoroutinefunction(glossary_page_module._handle_bulk_confirm)
+    assert asyncio.iscoroutinefunction(glossary_page_module._handle_export_json)
+    assert asyncio.iscoroutinefunction(glossary_page_module._open_affected_chapters_dialog)
+    assert asyncio.iscoroutinefunction(import_export_module._handle_upload_event)
+    assert asyncio.iscoroutinefunction(import_export_module._handle_preview_click)
+    assert asyncio.iscoroutinefunction(import_export_module._handle_commit_click)
+    assert asyncio.iscoroutinefunction(import_export_module._handle_export_click)
+    assert asyncio.iscoroutinefunction(import_export_module._handle_scrape_preview_click)
+    assert asyncio.iscoroutinefunction(supervisor_page_module._resolve_event_and_refresh)
+    assert asyncio.iscoroutinefunction(supervisor_page_module._handle_deep_audit_click)
+    assert asyncio.iscoroutinefunction(supervisor_page_module._handle_unlock_breaker)

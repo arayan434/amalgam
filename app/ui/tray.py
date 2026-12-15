@@ -77,6 +77,8 @@ class AmalgamTrayApp:
         self._on_exit = on_exit
         self._icon_factory: Callable[..., Any] = icon_factory or pystray.Icon
         self._icon: Any | None = None
+        self._lock = threading.Lock()
+        self._stopped = False
 
     def _build_menu(self) -> pystray.Menu:
         return pystray.Menu(
@@ -142,6 +144,8 @@ class AmalgamTrayApp:
 
     def run(self, *, detached: bool = False) -> None:
         """Запускає цикл подій іконки системного трею."""
+        with self._lock:
+            self._stopped = False
         icon = self._ensure_icon()
         if detached:
             icon.run_detached()
@@ -150,10 +154,13 @@ class AmalgamTrayApp:
 
     def stop(self) -> None:
         """Безпечно зупиняє іконку системного трею, якщо її вже створено."""
-        if self._icon is None:
-            return
+        with self._lock:
+            icon = self._icon
+            if icon is None or self._stopped:
+                return
+            self._stopped = True
         try:
-            self._icon.stop()
+            icon.stop()
         except Exception:
             logger.warning("Не вдалося коректно зупинити іконку системного трею", exc_info=True)
 
@@ -168,8 +175,16 @@ def run_desktop_runtime(
 ) -> threading.Thread:
     """Запускає планувальник, фоновий потік веб-інтерфейсу та цикл системного трею."""
     start_scheduler_fn()
+
+    def _run_server() -> None:
+        try:
+            start_server_fn()
+        except Exception:
+            logger.exception("Помилка під час роботи веб-сервера Amalgam у фоновому потоці")
+            raise
+
     server_thread = threading.Thread(
-        target=start_server_fn,
+        target=_run_server,
         name="amalgam-web-ui",
         daemon=True,
     )

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import html
+import logging
 from collections.abc import Callable
 from typing import Any, Literal
 
 from nicegui import app, ui
 
 from app.db.models import ChapterStatus
+
+logger = logging.getLogger(__name__)
 
 ThemeMode = Literal["light", "dark", "auto"]
 THEME_STORAGE_KEY: str = "amalgam_theme_mode"
@@ -204,7 +207,9 @@ body {
 .amalgam-diff-ins {
     background-color: var(--amalgam-diff-ins-bg);
     color: var(--amalgam-diff-ins-text);
-    text-decoration: none;
+    text-decoration: underline;
+    text-decoration-thickness: 1.5px;
+    text-underline-offset: 2px;
     padding: 0 0.2rem;
     border-radius: 3px;
 }
@@ -237,6 +242,11 @@ body {
 .amalgam-badge-edited {
     background-color: var(--amalgam-success-bg);
     color: var(--amalgam-success-text);
+}
+
+.amalgam-badge-info {
+    background-color: var(--amalgam-info-bg);
+    color: var(--amalgam-info-text);
 }
 
 .amalgam-badge-error {
@@ -330,6 +340,79 @@ def theme_mode_icon(mode: ThemeMode) -> str:
     return "dark_mode"
 
 
+_THEME_CONTROLLER_ATTR: str = "_amalgam_theme_controller"
+
+
+class ThemeController:
+    """Контролер синхронізації теми між шапкою інтерфейсу та сторінкою налаштувань."""
+
+    def __init__(self, dark_mode: ui.dark_mode) -> None:
+        self._dark_mode = dark_mode
+        self._subscribers: list[Callable[[ThemeMode], None]] = []
+
+    @property
+    def current_mode(self) -> ThemeMode:
+        """Повертає поточний збережений режим теми."""
+        return get_saved_theme_mode()
+
+    def subscribe(self, callback: Callable[[ThemeMode], None]) -> None:
+        """Реєструє підписника на зміну режиму теми."""
+        if callback not in self._subscribers:
+            self._subscribers.append(callback)
+
+    def apply(self, mode: ThemeMode | str) -> ThemeMode:
+        """Зберігає режим теми, оновлює ui.dark_mode і сповіщає всіх підписників."""
+        normalized = set_saved_theme_mode(mode)
+        self._dark_mode.set_value(theme_mode_to_dark_value(normalized))
+        for subscriber in list(self._subscribers):
+            try:
+                subscriber(normalized)
+            except Exception:
+                logger.warning(
+                    "Не вдалося синхронізувати підписника теми оформлення",
+                    exc_info=True,
+                )
+        return normalized
+
+    def toggle(self) -> ThemeMode:
+        """Перемикає тему між світлою та темною і зберігає вибір."""
+        next_mode: ThemeMode = "light" if self.current_mode == "dark" else "dark"
+        return self.apply(next_mode)
+
+
+def get_theme_controller(dark_mode: ui.dark_mode | None) -> ThemeController | None:
+    """Повертає контролер теми, прикріплений до екземпляра ui.dark_mode."""
+    if dark_mode is None:
+        return None
+    controller = getattr(dark_mode, _THEME_CONTROLLER_ATTR, None)
+    return controller if isinstance(controller, ThemeController) else None
+
+
+def apply_theme_mode(
+    mode: ThemeMode,
+    *,
+    dark_mode: ui.dark_mode | None = None,
+) -> None:
+    """Застосовує й зберігає режим теми, синхронізуючи контролер сторінки."""
+    controller = get_theme_controller(dark_mode)
+    if controller is not None:
+        controller.apply(mode)
+        return
+    normalized = set_saved_theme_mode(mode)
+    if dark_mode is not None:
+        dark_mode.set_value(theme_mode_to_dark_value(normalized))
+
+
+def subscribe_theme_change(
+    dark_mode: ui.dark_mode | None,
+    callback: Callable[[ThemeMode], None],
+) -> None:
+    """Підписує callback на зміни теми поточного каркасу сторінки."""
+    controller = get_theme_controller(dark_mode)
+    if controller is not None:
+        controller.subscribe(callback)
+
+
 def build_page_shell(
     *,
     page_title: str,
@@ -341,6 +424,8 @@ def build_page_shell(
     apply_theme_styles()
     saved_mode = get_saved_theme_mode()
     dark_mode = ui.dark_mode(value=theme_mode_to_dark_value(saved_mode))
+    controller = ThemeController(dark_mode)
+    setattr(dark_mode, _THEME_CONTROLLER_ATTR, controller)
 
     drawer = ui.left_drawer(bordered=True).classes("amalgam-sidebar p-3 gap-1")
 
@@ -359,18 +444,15 @@ def build_page_shell(
                 )
 
         theme_btn = ui.button(icon=theme_mode_icon(saved_mode)).props(
-            'flat round dense aria-label="Перемкнути темну тему"'
+            'flat round dense aria-label="Перемкнути тему оформлення"'
         )
         theme_btn.classes("min-w-[36px] min-h-[36px]")
 
-        def _toggle_and_persist_theme() -> None:
-            current = get_saved_theme_mode()
-            next_mode: ThemeMode = "light" if current == "dark" else "dark"
-            set_saved_theme_mode(next_mode)
-            dark_mode.set_value(theme_mode_to_dark_value(next_mode))
-            theme_btn.props(f"icon={theme_mode_icon(next_mode)}")
+        def _sync_theme_button(mode: ThemeMode) -> None:
+            theme_btn.props(f"icon={theme_mode_icon(mode)}")
 
-        theme_btn.on_click(_toggle_and_persist_theme)
+        controller.subscribe(_sync_theme_button)
+        theme_btn.on_click(controller.toggle)
 
     with drawer:
         ui.label("Навігація").classes(

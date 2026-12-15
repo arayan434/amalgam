@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+import asyncio
+import inspect
+from collections.abc import Callable, Coroutine, Sequence
+from typing import Any, Literal
 
 from nicegui import ui
 
-from app.core.exceptions import AmalgamError
+from app.core.exceptions import AmalgamError, CircuitBreakerError, SafetyRefusalError
 from app.services.workspace_service import (
     ChapterSummaryDTO,
     PresetDTO,
@@ -21,6 +23,32 @@ from app.ui.theme import (
     status_badge_meta,
 )
 
+_PIPELINE_MODES: dict[str, str] = {
+    "full": "Повний конвеєр (Етапи 1-3)",
+    "stage1": "Етап 1 (NER і саммарі)",
+    "stage2": "Етап 2 (Чорновий переклад)",
+    "stage3": "Етап 3 (Літературна редактура)",
+}
+_BATCH_PROVIDERS: dict[str, str] = {
+    "gemini": "Google Gemini",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic Claude",
+}
+_BATCH_STAGES: dict[str, str] = {
+    "stage1": "Етап 1 (NER і саммарі)",
+    "stage2": "Етап 2 (Чорновий переклад)",
+    "stage3": "Етап 3 (Літературна редактура)",
+}
+_CHAPTER_SCOPES: dict[str, str] = {
+    "untranslated": "Усі неперекладені",
+    "selected": "Вибрані глави",
+    "range": "Діапазон глав",
+    "all": "Усі глави",
+}
+
+PipelineMode = Literal["full", "stage1", "stage2", "stage3"]
+BatchStage = Literal["stage1", "stage2", "stage3"]
+
 
 def _render_badge(*, icon: str, text: str, badge_cls: str) -> None:
     """Рендерить доступний бейдж із Material-іконкою та текстом."""
@@ -31,10 +59,64 @@ def _render_badge(*, icon: str, text: str, badge_cls: str) -> None:
 
 def _preset_select_options(presets: list[PresetDTO]) -> dict[int, str]:
     """Формує словник варіантів вибору мовного профілю для ui.select."""
-    options: dict[int, str] = {0: "Не вказано"}
+    options: dict[int, str] = {0: "(Без пресета)"}
     for preset in presets:
         options[preset.id] = f"{preset.name} ({preset.source_lang} -> {preset.target_lang})"
     return options
+
+
+async def _invoke_refresh(callback: Callable[[], Any]) -> None:
+    """Викликає синхронний або асинхронний колбек оновлення UI."""
+    result = callback()
+    if inspect.isawaitable(result):
+        await result
+
+
+def _normalize_pipeline_mode(raw: Any) -> PipelineMode:
+    """Валідує та повертає допустимий режим запуску конвеєра."""
+    value = str(raw or "full").strip()
+    if value == "stage1":
+        return "stage1"
+    if value == "stage2":
+        return "stage2"
+    if value == "stage3":
+        return "stage3"
+    return "full"
+
+
+def _normalize_batch_stage(raw: Any) -> BatchStage:
+    """Валідує та повертає допустимий етап для Batch API."""
+    value = str(raw or "stage2").strip()
+    if value == "stage1":
+        return "stage1"
+    if value == "stage3":
+        return "stage3"
+    return "stage2"
+
+
+def _resolve_target_chapter_ids(
+    chapters: list[ChapterSummaryDTO],
+    *,
+    scope: str,
+    selected_ids: Sequence[int],
+    range_start: int,
+    range_end: int,
+) -> list[int]:
+    """Обчислює впорядкований список ID глав відповідно до вибраного обсягу."""
+    if scope == "all":
+        return [chapter.id for chapter in chapters]
+    if scope == "selected":
+        selected_set = {int(cid) for cid in selected_ids}
+        return [chapter.id for chapter in chapters if chapter.id in selected_set]
+    if scope == "range":
+        low = min(range_start, range_end)
+        high = max(range_start, range_end)
+        return [
+            chapter.id
+            for chapter in chapters
+            if low <= chapter.chapter_number <= high
+        ]
+    return [chapter.id for chapter in chapters if chapter.status.value != "edited"]
 
 
 def _navigate_to(target: str) -> Callable[[], None]:
@@ -50,112 +132,123 @@ def _make_unlock_handler(
     service: WorkspaceService,
     project_id: int,
     on_refresh: Callable[[], Any],
-) -> Callable[[], None]:
-    """Створює обробник ручного розблокування Circuit Breaker для проєкту."""
+) -> Callable[[], Coroutine[Any, Any, None]]:
+    """Створює асинхронний обробник ручного розблокування Circuit Breaker для проєкту."""
 
-    def _unlock() -> None:
+    async def _unlock() -> None:
         try:
-            service.unlock_circuit_breaker(project_id)
+            await asyncio.to_thread(service.unlock_circuit_breaker, project_id)
         except AmalgamError as exc:
             ui.notify(str(exc), type="negative")
             return
         ui.notify("Конвеєр розблоковано", type="positive")
-        on_refresh()
+        await _invoke_refresh(on_refresh)
 
     return _unlock
-
-
-def _reset_create_dialog(
-    service: WorkspaceService,
-    fields: dict[str, Any],
-) -> None:
-    """Скидає поля діалогу створення проєкту та оновлює список профілів."""
-    presets = service.list_presets()
-    preset_select: ui.select = fields["preset"]
-    preset_select.options = _preset_select_options(presets)
-    preset_select.value = presets[0].id if presets else 0
-    preset_select.update()
-    fields["title"].value = ""
-    fields["author"].value = ""
-    fields["description"].value = ""
-    fields["autopilot"].value = True
-    fields["stage1"].value = ""
-    fields["stage2"].value = ""
-    fields["stage3"].value = ""
-    fields["supervisor"].value = ""
-
-
-def _submit_create_project(
-    service: WorkspaceService,
-    fields: dict[str, Any],
-    dialog: ui.dialog,
-    on_created: Callable[[], Any],
-) -> None:
-    """Валідує форму та створює новий проєкт через WorkspaceService."""
-    preset_val = fields["preset"].value
-    preset_id = None if preset_val in (None, 0) else int(preset_val)
-    try:
-        service.create_project(
-            title=str(fields["title"].value or ""),
-            author=str(fields["author"].value or ""),
-            description=str(fields["description"].value or ""),
-            language_preset_id=preset_id,
-            autopilot_mode=bool(fields["autopilot"].value),
-            stage1_model=str(fields["stage1"].value or ""),
-            stage2_model=str(fields["stage2"].value or ""),
-            stage3_model=str(fields["stage3"].value or ""),
-            supervisor_model=str(fields["supervisor"].value or ""),
-        )
-    except AmalgamError as exc:
-        ui.notify(str(exc), type="negative")
-        return
-    dialog.close()
-    ui.notify("Проєкт створено", type="positive")
-    on_created()
 
 
 def _build_create_project_dialog(
     service: WorkspaceService,
     on_created: Callable[[], Any],
-) -> Callable[[], None]:
-    """Створює діалог нового проєкту та повертає функцію його відкриття."""
-    dialog = ui.dialog()
-    with dialog, ui.card().classes("w-full max-w-xl p-5 gap-3"):
-        ui.label("Створити проєкт перекладу").classes("text-lg font-bold")
-        title_input = ui.input("Назва книги / проєкту *").classes("w-full")
-        author_input = ui.input("Автор").classes("w-full")
-        desc_input = ui.textarea("Короткий опис").props("rows=2").classes("w-full")
-        preset_select = ui.select({0: "Не вказано"}, label="Мовний профіль", value=0).classes(
-            "w-full"
-        )
-        autopilot_switch = ui.switch("Автопілот конвеєра", value=True)
-        with ui.expansion("Моделі LLM (опціонально)", icon="tune").classes("w-full"):
-            stage1_input = ui.input("Модель Етапу 1 (NER і саммарі)").classes("w-full")
-            stage2_input = ui.input("Модель Етапу 2 (Переклад)").classes("w-full")
-            stage3_input = ui.input("Модель Етапу 3 (Редактура)").classes("w-full")
-            supervisor_input = ui.input("Модель AI-Супервізора").classes("w-full")
+) -> Callable[[], Coroutine[Any, Any, None]]:
+    """Повертає асинхронну функцію відкриття нового діалогу створення проєкту."""
 
-        fields: dict[str, Any] = {
-            "title": title_input,
-            "author": author_input,
-            "description": desc_input,
-            "preset": preset_select,
-            "autopilot": autopilot_switch,
-            "stage1": stage1_input,
-            "stage2": stage2_input,
-            "stage3": stage3_input,
-            "supervisor": supervisor_input,
-        }
-        with ui.row().classes("w-full justify-end gap-2 pt-2"):
-            ui.button("Скасувати", on_click=dialog.close).props("flat")
-            ui.button(
-                "Створити проєкт",
-                icon="add",
-                on_click=lambda: _submit_create_project(service, fields, dialog, on_created),
-            )
+    async def _open_dialog() -> None:
+        try:
+            presets = await asyncio.to_thread(service.list_presets)
+        except AmalgamError as exc:
+            ui.notify(str(exc), type="negative")
+            return
 
-    def _open_dialog() -> None:
-        _reset_create_dialog(service, fields)
+        preset_options = _preset_select_options(presets)
+        default_preset = presets[0].id if presets else 0
+        dialog = ui.dialog()
+        is_submitting = False
+
+        def _cleanup_dialog() -> None:
+            if not dialog.is_deleted:
+                dialog.delete()
+
+        def _cancel_dialog() -> None:
+            if not dialog.is_deleted:
+                dialog.close()
+                dialog.delete()
+
+        dialog.on("hide", lambda _: _cleanup_dialog())
+
+        with dialog, ui.card().classes("w-full max-w-xl p-5 gap-3"):
+            ui.label("Створити проєкт перекладу").classes("text-lg font-bold")
+            title_input = ui.input("Назва книги / проєкту *").classes("w-full")
+            author_input = ui.input("Автор").classes("w-full")
+            desc_input = ui.textarea("Короткий опис").props("rows=2").classes("w-full")
+            preset_select = ui.select(
+                preset_options,
+                label="Мовний профіль",
+                value=default_preset,
+            ).classes("w-full")
+            autopilot_switch = ui.switch("Автопілот конвеєра", value=True)
+            with ui.expansion("Моделі LLM (опціонально)", icon="tune").classes("w-full"):
+                stage1_input = ui.input("Модель Етапу 1 (NER і саммарі)").classes("w-full")
+                stage2_input = ui.input("Модель Етапу 2 (Переклад)").classes("w-full")
+                stage3_input = ui.input("Модель Етапу 3 (Редактура)").classes("w-full")
+                supervisor_input = ui.input("Модель AI-Супервізора").classes("w-full")
+
+            with ui.row().classes("w-full justify-end gap-2 pt-2"):
+                cancel_btn = ui.button("Скасувати", on_click=_cancel_dialog).props("flat")
+                submit_btn = ui.button("Створити проєкт", icon="add")
+
+            async def _submit() -> None:
+                nonlocal is_submitting
+                if is_submitting or dialog.is_deleted:
+                    return
+
+                preset_val = preset_select.value
+                preset_id = None if preset_val in (None, 0, "0", "") else int(preset_val)
+                title = str(title_input.value or "")
+                author = str(author_input.value or "")
+                description = str(desc_input.value or "")
+                autopilot_mode = bool(autopilot_switch.value)
+                stage1_model = str(stage1_input.value or "")
+                stage2_model = str(stage2_input.value or "")
+                stage3_model = str(stage3_input.value or "")
+                supervisor_model = str(supervisor_input.value or "")
+
+                is_submitting = True
+                if not submit_btn.is_deleted:
+                    submit_btn.disable()
+                if not cancel_btn.is_deleted:
+                    cancel_btn.disable()
+                try:
+                    await asyncio.to_thread(
+                        service.create_project,
+                        title=title,
+                        author=author,
+                        description=description,
+                        language_preset_id=preset_id,
+                        autopilot_mode=autopilot_mode,
+                        stage1_model=stage1_model,
+                        stage2_model=stage2_model,
+                        stage3_model=stage3_model,
+                        supervisor_model=supervisor_model,
+                    )
+                except AmalgamError as exc:
+                    ui.notify(str(exc), type="negative")
+                    return
+                finally:
+                    is_submitting = False
+                    if not submit_btn.is_deleted:
+                        submit_btn.enable()
+                    if not cancel_btn.is_deleted:
+                        cancel_btn.enable()
+
+                if not dialog.is_deleted:
+                    dialog.close()
+                    dialog.delete()
+                ui.notify("Проєкт створено", type="positive")
+                await _invoke_refresh(on_created)
+
+            submit_btn.on_click(_submit)
+
         dialog.open()
 
     return _open_dialog
@@ -340,7 +433,7 @@ def _render_missing_project_card(message: str) -> None:
         )
 
 
-def _render_dashboard_view(service: WorkspaceService) -> None:
+async def _render_dashboard_view(service: WorkspaceService) -> None:
     """Рендерить головну сторінку дашборду зі списком проєктів і діалогом створення."""
     build_page_shell(page_title="Дашборд проєктів", active_nav="dashboard")
     open_create_dialog = _build_create_project_dialog(
@@ -355,8 +448,8 @@ def _render_dashboard_view(service: WorkspaceService) -> None:
         ui.button("Створити проєкт", icon="add", on_click=open_create_dialog)
 
     @ui.refreshable
-    def render_projects() -> None:
-        cards = service.list_project_cards()
+    async def render_projects() -> None:
+        cards = await asyncio.to_thread(service.list_project_cards)
         if not cards:
             render_empty_state(
                 icon="auto_stories",
@@ -370,13 +463,13 @@ def _render_dashboard_view(service: WorkspaceService) -> None:
             for card in cards:
                 _render_project_card(service, card, render_projects.refresh)
 
-    render_projects()
+    await render_projects()
 
 
-def _render_project_overview_view(service: WorkspaceService, project_id: int) -> None:
-    """Рендерить сторінку огляду конкретного проєкту та списку його глав."""
+async def _render_project_overview_view(service: WorkspaceService, project_id: int) -> None:
+    """Рендерить сторінку огляду конкретного проєкту, запуску перекладу та списку глав."""
     try:
-        initial_card = service.get_project_card(project_id)
+        initial_card = await asyncio.to_thread(service.get_project_card, project_id)
     except AmalgamError as exc:
         build_page_shell(page_title="Проєкт не знайдено", active_nav="project")
         _render_missing_project_card(str(exc))
@@ -390,9 +483,9 @@ def _render_project_overview_view(service: WorkspaceService, project_id: int) ->
     )
 
     @ui.refreshable
-    def render_overview() -> None:
-        card = service.get_project_card(project_id)
-        chapters = service.list_chapters(project_id)
+    async def render_overview() -> None:
+        card = await asyncio.to_thread(service.get_project_card, project_id)
+        chapters = await asyncio.to_thread(service.list_chapters, project_id)
         with ui.column().classes("w-full gap-4"):
             if card.circuit_breaker_tripped:
                 render_circuit_breaker_banner(
@@ -401,21 +494,278 @@ def _render_project_overview_view(service: WorkspaceService, project_id: int) ->
                 )
             _render_project_summary_row(card)
             _render_overview_actions(card.id)
+            if chapters:
+                _render_pipeline_controls_section(
+                    service,
+                    card,
+                    chapters,
+                    on_refresh=render_overview.refresh,
+                )
             _render_chapters_section(project_id, chapters)
 
-    render_overview()
+    await render_overview()
 
 
 def register_dashboard_page(service: WorkspaceService) -> None:
     """Реєструє маршрути дашборду проєктів та сторінки огляду проєкту."""
 
     @ui.page("/")
-    def dashboard_page() -> None:
-        _render_dashboard_view(service)
+    async def dashboard_page() -> None:
+        await _render_dashboard_view(service)
 
     @ui.page("/project/{project_id}")
-    def project_overview_page(project_id: int) -> None:
-        _render_project_overview_view(service, project_id)
+    async def project_overview_page(project_id: int) -> None:
+        await _render_project_overview_view(service, project_id)
+
+
+def _render_chapter_scope_picker(
+    chapters: list[ChapterSummaryDTO],
+) -> Callable[[], list[int]]:
+    """Рендерить селектор обсягу глав (неперекладені / вибрані / діапазон / усі)."""
+    chapter_numbers = [chapter.chapter_number for chapter in chapters]
+    min_num = min(chapter_numbers)
+    max_num = max(chapter_numbers)
+    chapter_options = {
+        chapter.id: f"Глава {chapter.chapter_number}. {chapter.title or 'Без назви'}"
+        for chapter in chapters
+    }
+
+    scope_select = ui.select(
+        _CHAPTER_SCOPES,
+        label="Обсяг глав",
+        value="untranslated",
+    ).classes("w-full")
+
+    selected_select = ui.select(
+        chapter_options,
+        label="Виберіть конкретні глави",
+        multiple=True,
+        value=[],
+    ).props("use-chips clearable").classes("w-full")
+    selected_select.bind_visibility_from(scope_select, "value", value="selected")
+
+    with ui.row().classes("w-full gap-3 flex-wrap") as range_row:
+        range_from = ui.number(
+            "Від глави",
+            value=min_num,
+            min=min_num,
+            max=max_num,
+            precision=0,
+        ).classes("flex-1 min-w-[140px]")
+        range_to = ui.number(
+            "До глави",
+            value=max_num,
+            min=min_num,
+            max=max_num,
+            precision=0,
+        ).classes("flex-1 min-w-[140px]")
+    range_row.bind_visibility_from(scope_select, "value", value="range")
+
+    def _current_target_ids() -> list[int]:
+        raw_selected = selected_select.value
+        selected_ids = (
+            [int(item) for item in raw_selected]
+            if isinstance(raw_selected, (list, tuple, set))
+            else []
+        )
+        start_val = int(range_from.value) if range_from.value is not None else min_num
+        end_val = int(range_to.value) if range_to.value is not None else max_num
+        return _resolve_target_chapter_ids(
+            chapters,
+            scope=str(scope_select.value or "untranslated"),
+            selected_ids=selected_ids,
+            range_start=start_val,
+            range_end=end_val,
+        )
+
+    scope_count_label = ui.label("").classes(
+        "text-sm font-medium text-[var(--amalgam-text-muted)]"
+    )
+
+    def _update_scope_summary(*_: Any) -> None:
+        if not scope_count_label.is_deleted:
+            scope_count_label.set_text(f"Обрано глав до запуску: {len(_current_target_ids())}")
+
+    _update_scope_summary()
+    scope_select.on_value_change(_update_scope_summary)
+    selected_select.on_value_change(_update_scope_summary)
+    range_from.on_value_change(_update_scope_summary)
+    range_to.on_value_change(_update_scope_summary)
+    return _current_target_ids
+
+
+def _render_pipeline_controls_section(
+    service: WorkspaceService,
+    card: ProjectCardDTO,
+    chapters: list[ChapterSummaryDTO],
+    on_refresh: Callable[[], Any],
+) -> None:
+    """Рендерить панель «Запуск перекладу» для Realtime-конвеєра та Batch API."""
+    with ui.card().classes("amalgam-card !min-h-0 w-full p-5 gap-4"):
+        with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
+            with ui.row().classes("items-center gap-2"):
+                ui.icon("play_circle", size="22px")
+                ui.label("Запуск перекладу").classes("text-lg font-semibold")
+            if card.autopilot_mode:
+                _render_badge(
+                    icon="smart_toy",
+                    text="Автопілот увімкнено",
+                    badge_cls="amalgam-badge-edited",
+                )
+            else:
+                _render_badge(
+                    icon="tune",
+                    text="Напівавтомат (пауза перед редакцією)",
+                    badge_cls="amalgam-badge-extracted",
+                )
+
+        autopilot_hint = (
+            "Автопілот: глави проходять Етапи 1-3 без зупинки, якщо немає критичних прапорців."
+            if card.autopilot_mode
+            else "Напівавтомат: після Етапу 2 конвеєр призупиняється для перевірки чорновика."
+        )
+        ui.label(autopilot_hint).classes("text-sm text-[var(--amalgam-text-muted)]")
+        get_target_ids = _render_chapter_scope_picker(chapters)
+
+        with ui.grid(columns=2).classes("w-full gap-4"):
+            with ui.column().classes(
+                "gap-3 p-4 rounded-lg border border-[var(--amalgam-border-subtle)]"
+            ):
+                ui.label("Realtime-запуск").classes("font-semibold text-base")
+                mode_select = ui.select(
+                    _PIPELINE_MODES,
+                    label="Режим конвеєра",
+                    value="full",
+                ).classes("w-full")
+                force_checkbox = ui.checkbox(
+                    "Перезаписати вручну відредаговані глави",
+                    value=False,
+                )
+                realtime_btn = ui.button("Запустити Realtime", icon="play_arrow").classes(
+                    "w-full min-h-[40px]"
+                )
+
+            with ui.column().classes(
+                "gap-3 p-4 rounded-lg border border-[var(--amalgam-border-subtle)]"
+            ):
+                ui.label("Пакетний режим (Batch API)").classes("font-semibold text-base")
+                provider_select = ui.select(
+                    _BATCH_PROVIDERS,
+                    label="Провайдер Batch",
+                    value="gemini",
+                ).classes("w-full")
+                batch_stage_select = ui.select(
+                    _BATCH_STAGES,
+                    label="Етап пакетної обробки",
+                    value="stage2",
+                ).classes("w-full")
+                batch_btn = ui.button(
+                    "Відправити в Batch (50% економії)",
+                    icon="cloud_upload",
+                ).props("outline").classes("w-full min-h-[40px]")
+
+        with ui.row().classes("items-center gap-2") as status_row:
+            ui.spinner(size="sm")
+            status_label = ui.label("").classes("text-sm text-[var(--amalgam-text-muted)]")
+        status_row.set_visibility(False)
+
+        is_running = False
+
+        def _set_running_state(running: bool, message: str = "") -> None:
+            nonlocal is_running
+            is_running = running
+            if not status_row.is_deleted:
+                status_row.set_visibility(running)
+            if not status_label.is_deleted:
+                status_label.set_text(message)
+            for btn in (realtime_btn, batch_btn):
+                if not btn.is_deleted:
+                    if running:
+                        btn.disable()
+                    else:
+                        btn.enable()
+
+        async def _run_realtime() -> None:
+            if is_running:
+                return
+            target_ids = get_target_ids()
+            if not target_ids:
+                ui.notify("Немає глав у вибраному обсязі для запуску.", type="warning")
+                return
+
+            selected_mode = _normalize_pipeline_mode(mode_select.value)
+            force_overwrite = bool(force_checkbox.value)
+            _set_running_state(True, f"Виконання Realtime ({len(target_ids)} гл.)...")
+            try:
+                results = await asyncio.to_thread(
+                    service.run_chapters_pipeline,
+                    card.id,
+                    target_ids,
+                    mode=selected_mode,
+                    force_overwrite=force_overwrite,
+                )
+            except CircuitBreakerError as exc:
+                ui.notify(f"Аварійна зупинка конвеєра: {exc}", type="negative")
+                await _invoke_refresh(on_refresh)
+                return
+            except SafetyRefusalError as exc:
+                ui.notify(
+                    f"Зупинка фільтром безпеки ({exc.model_name}, {exc.finish_reason}): {exc}",
+                    type="negative",
+                )
+                await _invoke_refresh(on_refresh)
+                return
+            except AmalgamError as exc:
+                ui.notify(str(exc), type="negative")
+                await _invoke_refresh(on_refresh)
+                return
+            finally:
+                _set_running_state(False)
+
+            flags_count = sum(len(item.flags) for item in results)
+            paused_count = sum(1 for item in results if item.paused_for_review)
+            summary_msg = (
+                f"Оброблено глав: {len(results)} | "
+                f"Прапорців: {flags_count} | На перевірці: {paused_count}"
+            )
+            ui.notify(summary_msg, type="warning" if paused_count > 0 else "positive")
+            await _invoke_refresh(on_refresh)
+
+        async def _submit_batch() -> None:
+            if is_running:
+                return
+            target_ids = get_target_ids()
+            if not target_ids:
+                ui.notify("Немає глав у вибраному обсязі для Batch.", type="warning")
+                return
+
+            provider = str(provider_select.value or "gemini")
+            stage = _normalize_batch_stage(batch_stage_select.value)
+            _set_running_state(True, f"Відправлення Batch ({len(target_ids)} гл.)...")
+            try:
+                job = await asyncio.to_thread(
+                    service.submit_batch_job,
+                    card.id,
+                    provider=provider,
+                    stage=stage,
+                    chapter_ids=target_ids,
+                )
+            except AmalgamError as exc:
+                ui.notify(str(exc), type="negative")
+                await _invoke_refresh(on_refresh)
+                return
+            finally:
+                _set_running_state(False)
+
+            ui.notify(
+                f"Batch-завдання #{job.id} створено (статус: {job.status}, "
+                f"глав: {len(job.chapter_ids)})",
+                type="positive",
+            )
+            await _invoke_refresh(on_refresh)
+
+        realtime_btn.on_click(_run_realtime)
+        batch_btn.on_click(_submit_batch)
 
 
 def _render_overview_actions(project_id: int) -> None:
