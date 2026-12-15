@@ -1,0 +1,285 @@
+"""Тести LLMGateway: трекінг токенів/кешу, Safety Refusal Halt та Circuit Breaker."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlmodel import select
+
+from app.core.config import Settings
+from app.core.exceptions import CircuitBreakerError, LLMProviderError, SafetyRefusalError
+from app.db.models import (
+    ApiUsageLog,
+    Chapter,
+    ChapterStatus,
+    EventLevel,
+    Project,
+    SystemEvent,
+)
+from app.db.session import create_db_engine, get_session, init_db
+from app.services.llm_gateway import LLMGateway
+
+
+def _make_mock_response(
+    *,
+    content: str = "<translation>Привіт, світе!</translation>",
+    finish_reason: str = "stop",
+    prompt_tokens: int = 100,
+    cached_tokens: int = 40,
+    completion_tokens: int = 80,
+) -> dict[str, Any]:
+    return {
+        "choices": [
+            {
+                "finish_reason": finish_reason,
+                "message": {"content": content},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        },
+    }
+
+
+def _setup_project_and_chapter(tmp_data_dir: Path) -> tuple[Any, Settings, int, int]:
+    settings = Settings(
+        data_dir=tmp_data_dir,
+        llm_max_retries=1,
+        circuit_breaker_max_consecutive_failures=3,
+        circuit_breaker_output_ratio_limit=2.5,
+        circuit_breaker_max_ngram_repeats=4,
+    )
+    engine = create_db_engine(settings.db_path)
+    init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+
+    with get_session(engine) as session:
+        project = Project(title="Demo Novel")
+        session.add(project)
+        session.flush()
+        assert project.id is not None
+
+        chapter = Chapter(
+            project_id=project.id,
+            chapter_number=1,
+            title="Глава 1",
+            raw_text="Оригінальний текст",
+            content_hash="hash-1",
+        )
+        session.add(chapter)
+        session.flush()
+        assert chapter.id is not None
+        return engine, settings, project.id, chapter.id
+
+
+def test_llm_gateway_tracks_tokens_and_cached_tokens(tmp_data_dir: Path) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                prompt_tokens=500,
+                cached_tokens=350,
+                completion_tokens=220,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+        result = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="gemini/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "<source_text>Test</source_text>"}],
+        )
+
+        assert result.input_tokens == 500
+        assert result.cached_tokens == 350
+        assert result.output_tokens == 220
+
+        with get_session(engine) as session:
+            logs = session.exec(select(ApiUsageLog)).all()
+            assert len(logs) == 1
+            assert logs[0].cached_tokens == 350
+            assert logs[0].stage == "stage2"
+    finally:
+        engine.dispose()
+
+
+def test_safety_refusal_halts_without_retries(tmp_data_dir: Path) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    call_count = 0
+
+    def _refusal_completion(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        return _make_mock_response(content="", finish_reason="SAFETY")
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=_refusal_completion,
+            sleep_fn=lambda _s: None,
+        )
+
+        with pytest.raises(SafetyRefusalError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="gemini/gemini-2.5-pro",
+                messages=[{"role": "user", "content": "test"}],
+            )
+
+        assert exc_info.value.finish_reason == "SAFETY"
+        assert call_count == 1  # жодних порожніх ретраїв
+
+        with get_session(engine) as session:
+            chapter = session.get(Chapter, chapter_id)
+            events = session.exec(select(SystemEvent)).all()
+            assert chapter is not None
+            assert chapter.status == ChapterStatus.ERROR
+            assert len(events) == 1
+            assert events[0].level == EventLevel.CRITICAL
+            assert events[0].category == "safety_refusal"
+    finally:
+        engine.dispose()
+
+
+def test_circuit_breaker_trips_on_output_ratio_and_blocks_until_unlock(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    call_count = 0
+
+    def _bloated_completion(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        return _make_mock_response(
+            content="нормальний унікальний текст без повторів",
+            prompt_tokens=100,
+            completion_tokens=300,  # > 2.5x та >= 200
+        )
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=_bloated_completion,
+            sleep_fn=lambda _s: None,
+        )
+
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert exc_info.value.reason == "output_ratio_exceeded"
+
+        # Повторний виклик має одразу блокуватися без звернення до провайдера
+        with pytest.raises(CircuitBreakerError) as blocked_exc:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert blocked_exc.value.reason == "already_tripped"
+        assert call_count == 1
+
+        # Після ручного розблокування конвеєр знову приймає запити
+        gateway.unlock_circuit_breaker(project_id)
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            prompt_tokens=100,
+            completion_tokens=90,
+        )
+        ok_resp = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert ok_resp.finish_reason == "stop"
+    finally:
+        engine.dispose()
+
+
+def test_circuit_breaker_trips_on_ngram_repetition_loop(tmp_data_dir: Path) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    loop_phrase = "він знову відкрив старі двері і зайшов у темну кімнату "
+    repeated_text = loop_phrase * 6
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                content=repeated_text,
+                prompt_tokens=200,
+                completion_tokens=120,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage3",
+                model="test-model",
+                messages=[{"role": "user", "content": "edit"}],
+            )
+        assert exc_info.value.reason == "repetition_loop"
+    finally:
+        engine.dispose()
+
+
+def test_circuit_breaker_trips_after_more_than_three_consecutive_failures(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    settings_no_retry = settings.model_copy(update={"llm_max_retries": 0})
+
+    def _failing_completion(**_kwargs: Any) -> Any:
+        raise TimeoutError("API timeout")
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings_no_retry,
+            completion_fn=_failing_completion,
+            sleep_fn=lambda _s: None,
+        )
+
+        for _ in range(3):
+            with pytest.raises(LLMProviderError):
+                gateway.complete(
+                    project_id=project_id,
+                    chapter_id=chapter_id,
+                    stage="stage1",
+                    model="test-model",
+                    messages=[{"role": "user", "content": "extract"}],
+                )
+
+        # 4-й послідовний збій активує Circuit Breaker
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage1",
+                model="test-model",
+                messages=[{"role": "user", "content": "extract"}],
+            )
+        assert exc_info.value.reason == "consecutive_failures"
+    finally:
+        engine.dispose()
