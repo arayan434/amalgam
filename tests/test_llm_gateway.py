@@ -546,3 +546,50 @@ def test_estimate_cost_usd_uses_local_cost_map_without_importing_litellm() -> No
     assert pytest.approx(batch_cost * 2.0) == realtime_cost
     if not was_loaded:
         assert "litellm" not in sys.modules
+
+
+def test_load_litellm_enables_drop_params_and_fails_fast_on_unsupported(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    from app.services.llm_gateway import _load_litellm
+
+    fake_litellm = SimpleNamespace(drop_params=False)
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_litellm)
+    loaded = _load_litellm()
+    assert loaded is fake_litellm
+    assert loaded.drop_params is True
+
+    class UnsupportedParamsError(Exception):
+        pass
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(update={"llm_max_retries": 3})
+    calls = 0
+
+    def _fail_unsupported(**_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise UnsupportedParamsError("temperature unsupported")
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_fail_unsupported,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(LLMProviderError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="gemini/gemini-3.5-flash-lite",
+                messages=[{"role": "user", "content": "test"}],
+            )
+        assert calls == 1
+    finally:
+        engine.dispose()

@@ -54,6 +54,7 @@ NON_RETRYABLE_ERROR_NAMES: frozenset[str] = frozenset(
         "UnprocessableEntityError",
         "ContextWindowExceededError",
         "InvalidRequestError",
+        "UnsupportedParamsError",
     }
 )
 RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 409, 429})
@@ -71,7 +72,12 @@ CompletionCallable = Callable[..., Any]
 def _load_litellm() -> Any:
     """Ліниво завантажує litellm із вимкненим мережевим оновленням карти цін."""
     os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-    return importlib.import_module("litellm")
+    module: Any = importlib.import_module("litellm")
+    # Нові/thinking-моделі (Gemini 3.5+, OpenAI o-серії) можуть не приймати окремі параметри
+    # на кшталт temperature; drop_params=True безпечно відфільтровує непідтримувані параметри.
+    if getattr(module, "drop_params", None) is not True:
+        module.drop_params = True
+    return module
 
 
 @lru_cache(maxsize=1)
