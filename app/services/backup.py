@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from app.core.config import Settings, get_settings, safe_resolve_path
 from app.core.exceptions import BackupError
@@ -46,6 +48,27 @@ def _build_backup_filename(timestamp: datetime, sanitized_label: str) -> str:
     if sanitized_label:
         return f"{BACKUP_PREFIX}{stamp}.{sanitized_label}.db"
     return f"{BACKUP_PREFIX}{stamp}.db"
+
+
+def _verify_sqlite_quick_check(db_path: Path, *, timeout_seconds: float) -> None:
+    """Перевіряє цілісність файлу SQLite через PRAGMA quick_check."""
+    if not db_path.exists() or not db_path.is_file():
+        raise BackupError(f"Файл бази даних для перевірки не знайдено: '{db_path}'.")
+
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=timeout_seconds)) as conn:
+            rows = conn.execute("PRAGMA quick_check;").fetchall()
+    except sqlite3.Error as exc:
+        raise BackupError(
+            f"Файл бази даних '{db_path.name}' пошкоджений або не є валідною SQLite БД: {exc}"
+        ) from exc
+
+    results = [str(row[0]).strip().lower() for row in rows if row]
+    if results != ["ok"]:
+        details = "; ".join(str(row[0]) for row in rows if row) or "невідома помилка"
+        raise BackupError(
+            f"Перевірка PRAGMA quick_check не пройдена для '{db_path.name}': {details}"
+        )
 
 
 def _run_sqlite_backup(
@@ -106,23 +129,28 @@ class BackupService:
                 return candidate_path
         raise BackupError("Не вдалося згенерувати унікальне ім'я файлу резервної копії.")
 
-    def create_backup(self, *, label: str = "") -> BackupInfo:
-        """Створює гарячу резервну копію активної WAL БД та запускає ротацію."""
+    def _create_backup_internal(self, *, label: str = "", prune: bool = True) -> BackupInfo:
+        """Атомарно створює гарячу резервну копію активної WAL БД через тимчасовий файл."""
         if not self._db_path.exists() or not self._db_path.is_file():
             raise BackupError(f"Файл бази даних не знайдено: '{self._db_path}'.")
 
         self._backups_dir.mkdir(parents=True, exist_ok=True)
         target_path = self._allocate_backup_path(label)
+        tmp_path = safe_resolve_path(
+            self._backups_dir,
+            f".{target_path.name}.{uuid4().hex[:8]}.tmp",
+        )
 
         try:
             _run_sqlite_backup(
                 self._db_path,
-                target_path,
+                tmp_path,
                 timeout_seconds=self._timeout_seconds,
             )
+            _verify_sqlite_quick_check(tmp_path, timeout_seconds=self._timeout_seconds)
+            os.replace(tmp_path, target_path)
         except Exception:
-            if target_path.exists():
-                target_path.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
             raise
 
         stat = target_path.stat()
@@ -132,8 +160,13 @@ class BackupService:
             size_bytes=stat.st_size,
             created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
         )
-        self.prune_old_backups()
+        if prune:
+            self.prune_old_backups()
         return info
+
+    def create_backup(self, *, label: str = "") -> BackupInfo:
+        """Створює гарячу резервну копію активної WAL БД та запускає ротацію."""
+        return self._create_backup_internal(label=label, prune=True)
 
     def list_backups(self) -> list[BackupInfo]:
         """Повертає список доступних бекапів, відсортований від найновішого до найстарішого."""
@@ -182,10 +215,24 @@ class BackupService:
         if not target_backup.exists() or not target_backup.is_file():
             raise BackupError(f"Файл резервної копії не знайдено: '{backup_filename}'.")
 
+        _verify_sqlite_quick_check(target_backup, timeout_seconds=self._timeout_seconds)
+
+        if self._db_path.exists() and self._db_path.is_file():
+            self._create_backup_internal(label="pre_restore", prune=False)
+
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         _run_sqlite_backup(
             target_backup,
             self._db_path,
             timeout_seconds=self._timeout_seconds,
         )
+        try:
+            with closing(
+                sqlite3.connect(str(self._db_path), timeout=self._timeout_seconds)
+            ) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error as exc:
+            logger.warning("Не вдалося виконати WAL checkpoint після відновлення: %s", exc)
+
+        self.prune_old_backups()
         return self._db_path

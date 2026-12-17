@@ -5,16 +5,17 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
-from collections.abc import Sequence
+import socket
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, NavigableString, Tag
 from soupsieve import SelectorSyntaxError
 
-from app.core.config import Settings, get_settings
+from app.core.config import MAX_UPLOAD_SIZE_BYTES, Settings, get_settings
 from app.core.exceptions import EncodingError, ScraperError
 from app.services.ingestor import (
     BaseParser,
@@ -29,6 +30,8 @@ from app.services.ingestor import (
 logger = logging.getLogger(__name__)
 
 ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECTS: int = 5
 DEFAULT_WEB_CONTENT_SELECTOR: str = "article, main, body"
 BLOCK_TAG_NAMES: tuple[str, ...] = (
     "p",
@@ -73,8 +76,52 @@ def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return False
 
 
-def validate_scrape_url(url: str, *, allow_private_hosts: bool = False) -> str:
-    """Валідує URL для скрапінгу та блокує локальні/приватні адреси (захист від SSRF)."""
+def _resolve_host_ips(
+    hostname: str,
+    *,
+    resolver_fn: Callable[[str], Sequence[str]] | None = None,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Розв'язує доменне ім'я у список IP-адрес для перевірки SSRF."""
+    raw_ips: list[str] = []
+    try:
+        if resolver_fn is not None:
+            raw_ips.extend(resolver_fn(hostname))
+        else:
+            addr_infos = socket.getaddrinfo(hostname, None)
+            for _family, _type, _proto, _canonname, sockaddr in addr_infos:
+                if sockaddr and isinstance(sockaddr[0], str):
+                    raw_ips.append(sockaddr[0])
+    except socket.gaierror as exc:
+        logger.debug(
+            "DNS-перевірку для '%s' пропущено (%s): офлайн-середовище або нерозв'язний хост.",
+            hostname,
+            exc,
+        )
+        return []
+
+    resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw_ip in raw_ips:
+        cleaned_ip = raw_ip.split("%", 1)[0].strip()
+        if not cleaned_ip:
+            continue
+        try:
+            resolved.append(ipaddress.ip_address(cleaned_ip))
+        except ValueError:
+            logger.debug(
+                "Ігноровано некоректний IP '%s' під час DNS-розв'язання '%s'.",
+                raw_ip,
+                hostname,
+            )
+    return resolved
+
+
+def validate_scrape_url(
+    url: str,
+    *,
+    allow_private_hosts: bool = False,
+    resolver_fn: Callable[[str], Sequence[str]] | None = None,
+) -> str:
+    """Валідує URL для скрапінгу та блокує локальні/приватні адреси і DNS-rebinding (SSRF)."""
     cleaned = url.strip()
     if not cleaned:
         raise ScraperError("URL для веб-імпорту не може бути порожнім.")
@@ -94,7 +141,8 @@ def validate_scrape_url(url: str, *, allow_private_hosts: bool = False) -> str:
     if not allow_private_hosts:
         normalized_host = hostname.lower().rstrip(".")
         if (
-            normalized_host == "localhost"
+            not normalized_host
+            or normalized_host == "localhost"
             or normalized_host.endswith(".localhost")
             or normalized_host.endswith(".local")
             or normalized_host.endswith(".internal")
@@ -108,10 +156,18 @@ def validate_scrape_url(url: str, *, allow_private_hosts: bool = False) -> str:
         except ValueError:
             ip = None
 
-        if ip is not None and _is_disallowed_ip(ip):
-            raise ScraperError(
-                f"Доступ до приватної або службової IP-адреси '{hostname}' заблоковано (SSRF)."
-            )
+        if ip is not None:
+            if _is_disallowed_ip(ip):
+                raise ScraperError(
+                    f"Доступ до приватної або службової IP-адреси '{hostname}' заблоковано (SSRF)."
+                )
+        else:
+            for resolved_ip in _resolve_host_ips(normalized_host, resolver_fn=resolver_fn):
+                if _is_disallowed_ip(resolved_ip):
+                    raise ScraperError(
+                        f"Домен '{hostname}' розв'язано у приватну або службову IP-адресу "
+                        f"'{resolved_ip}' (SSRF)."
+                    )
 
     return cleaned
 
@@ -181,6 +237,35 @@ def _extract_node_text(node: Tag) -> str:
     return normalize_text(collapsed)
 
 
+def _read_stream_bounded(response: httpx.Response, *, max_bytes: int) -> bytes:
+    """Читає потокову HTTP-відповідь із раннім перериванням при перевищенні ліміту байтів."""
+    content_length_raw = response.headers.get("content-length")
+    if content_length_raw is not None:
+        try:
+            content_length = int(content_length_raw.strip())
+        except ValueError:
+            content_length = None
+        if content_length is not None and content_length > max_bytes:
+            raise ScraperError(
+                f"Розмір HTML-відповіді ({content_length} байт) перевищує ліміт "
+                f"{max_bytes} байт."
+            )
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise ScraperError(
+                f"Розмір HTML-відповіді (>{max_bytes} байт) перевищує ліміт "
+                f"{max_bytes} байт."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class WebScraper(BaseParser):
     """Веб-парсер глав художніх текстів із підтримкою CSS-селекторів та SSRF-захистом."""
 
@@ -191,48 +276,83 @@ class WebScraper(BaseParser):
         timeout_seconds: float = 30.0,
         transport: httpx.BaseTransport | None = None,
         allow_private_hosts: bool = False,
+        max_bytes: int | None = None,
+        resolver_fn: Callable[[str], Sequence[str]] | None = None,
     ) -> None:
         if timeout_seconds <= 0:
             raise ScraperError("Таймаут HTTP-запиту має бути додатним числом.")
         self._settings = settings or get_settings()
+        resolved_max_bytes = (
+            max_bytes
+            if max_bytes is not None
+            else (self._settings.max_upload_size_bytes or MAX_UPLOAD_SIZE_BYTES)
+        )
+        if resolved_max_bytes <= 0:
+            raise ScraperError("Ліміт розміру відповіді (max_bytes) має бути додатним числом.")
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._allow_private_hosts = allow_private_hosts
+        self._max_bytes = resolved_max_bytes
+        self._resolver_fn = resolver_fn
 
-    def fetch_html(self, url: str) -> str:
-        """Завантажує HTML-сторінку з перевіркою SSRF, ліміту розміру та кодування."""
-        safe_url = validate_scrape_url(url, allow_private_hosts=self._allow_private_hosts)
+    def fetch_html(self, url: str, *, max_bytes: int | None = None) -> str:
+        """Завантажує HTML-сторінку з перевіркою SSRF, ручними редиректами та потоковим лімітом."""
+        effective_max_bytes = self._max_bytes if max_bytes is None else max_bytes
+        if effective_max_bytes <= 0:
+            raise ScraperError("Ліміт розміру відповіді (max_bytes) має бути додатним числом.")
+
+        current_url = validate_scrape_url(
+            url,
+            allow_private_hosts=self._allow_private_hosts,
+            resolver_fn=self._resolver_fn,
+        )
+        content_bytes = b""
 
         try:
             with httpx.Client(
                 timeout=self._timeout_seconds,
-                follow_redirects=True,
+                follow_redirects=False,
                 transport=self._transport,
             ) as client:
-                response = client.get(safe_url)
-                validate_scrape_url(
-                    str(response.url),
-                    allow_private_hosts=self._allow_private_hosts,
-                )
-                response.raise_for_status()
+                for redirect_hop in range(MAX_REDIRECTS + 1):
+                    with client.stream("GET", current_url) as response:
+                        if response.status_code in REDIRECT_STATUS_CODES:
+                            if redirect_hop >= MAX_REDIRECTS:
+                                raise ScraperError(
+                                    f"Перевищено максимальну кількість перенаправлень "
+                                    f"({MAX_REDIRECTS}) для '{current_url}'."
+                                )
+                            location = response.headers.get("location")
+                            if not location or not location.strip():
+                                raise ScraperError(
+                                    f"Сервер повернув редирект {response.status_code} без "
+                                    f"заголовка Location для '{current_url}'."
+                                )
+                            next_url = urljoin(current_url, location.strip())
+                            current_url = validate_scrape_url(
+                                next_url,
+                                allow_private_hosts=self._allow_private_hosts,
+                                resolver_fn=self._resolver_fn,
+                            )
+                            continue
+
+                        response.raise_for_status()
+                        content_bytes = _read_stream_bounded(
+                            response,
+                            max_bytes=effective_max_bytes,
+                        )
+                        break
         except ScraperError:
             raise
         except httpx.HTTPError as exc:
-            logger.warning("Помилка HTTP під час завантаження '%s': %s", safe_url, exc)
-            raise ScraperError(f"Не вдалося завантажити сторінку '{safe_url}': {exc}") from exc
-
-        content_bytes = response.content
-        if len(content_bytes) > self._settings.max_upload_size_bytes:
-            raise ScraperError(
-                f"Розмір HTML-відповіді ({len(content_bytes)} байт) перевищує ліміт "
-                f"{self._settings.max_upload_size_bytes} байт."
-            )
+            logger.warning("Помилка HTTP під час завантаження '%s': %s", current_url, exc)
+            raise ScraperError(f"Не вдалося завантажити сторінку '{current_url}': {exc}") from exc
 
         try:
             return decode_bytes_to_utf8(content_bytes)
         except EncodingError as exc:
             raise ScraperError(
-                f"Не вдалося декодувати HTML зі сторінки '{safe_url}': {exc}"
+                f"Не вдалося декодувати HTML зі сторінки '{current_url}': {exc}"
             ) from exc
 
     def extract_chapter_from_html(

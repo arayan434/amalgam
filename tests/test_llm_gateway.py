@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 from sqlmodel import select
 
 from app.core.config import Settings
@@ -19,7 +21,7 @@ from app.db.models import (
     SystemEvent,
 )
 from app.db.session import create_db_engine, get_session, init_db
-from app.services.llm_gateway import LLMGateway
+from app.services.llm_gateway import LLMGateway, has_ngram_repetition_loop
 
 
 def _make_mock_response(
@@ -281,5 +283,486 @@ def test_circuit_breaker_trips_after_more_than_three_consecutive_failures(
                 messages=[{"role": "user", "content": "extract"}],
             )
         assert exc_info.value.reason == "consecutive_failures"
+    finally:
+        engine.dispose()
+
+
+def test_llm_gateway_forwards_credentials_and_api_base(tmp_data_dir: Path) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={
+            "gemini_api_key": SecretStr("AIzaSecretTestKey123456"),
+            "openrouter_api_key": SecretStr("sk-or-secret-test-999"),
+            "nvidia_nim_api_key": SecretStr("nvapi-secret-test-1234567890"),
+        }
+    )
+    captured_calls: list[dict[str, Any]] = []
+
+    def _recording_completion(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(kwargs)
+        return _make_mock_response()
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_recording_completion,
+            sleep_fn=lambda _s: None,
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="gemini/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="openrouter/google/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
+
+        assert captured_calls[0]["api_key"] == "AIzaSecretTestKey123456"
+        assert "api_base" not in captured_calls[0]
+        assert captured_calls[1]["api_key"] == "sk-or-secret-test-999"
+        assert "api_base" not in captured_calls[1]
+        assert captured_calls[2]["model"] == "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+        assert captured_calls[2]["api_key"] == "nvapi-secret-test-1234567890"
+        assert captured_calls[2]["api_base"] == "https://integrate.api.nvidia.com/v1"
+        assert captured_calls[3]["model"] == "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+        assert captured_calls[3]["api_key"] == "nvapi-secret-test-1234567890"
+        assert captured_calls[3]["api_base"] == "https://integrate.api.nvidia.com/v1"
+        assert captured_calls[3]["num_retries"] == 0
+        assert captured_calls[3]["max_retries"] == 0
+    finally:
+        engine.dispose()
+
+
+def test_rate_limit_429_uses_extended_backoff_and_respects_retry_after(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={
+            "llm_max_retries": 3,
+            "nvidia_nim_min_request_interval_seconds": 0.0,
+        }
+    )
+
+    class RateLimitError(Exception):
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            super().__init__("Error code: 429")
+            self.status_code = 429
+            self.response = (
+                type("_Resp", (), {"headers": headers})() if headers is not None else None
+            )
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _flaky_429(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RateLimitError({"Retry-After": "12"})
+        if attempts == 2:
+            raise RateLimitError({"X-RateLimit-Reset": "15"})
+        if attempts == 3:
+            raise RateLimitError()
+        return _make_mock_response()
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_flaky_429,
+            sleep_fn=sleeps.append,
+        )
+        result = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        assert result.content == "<translation>Привіт, світе!</translation>"
+        assert attempts == 4
+        assert len(sleeps) == 3
+        assert 12.0 <= sleeps[0] <= 13.0
+        assert 15.0 <= sleeps[1] <= 16.0
+        assert 16.0 <= sleeps[2] <= 17.0
+    finally:
+        engine.dispose()
+
+
+def test_nvidia_nim_proactive_pacing_waits_between_consecutive_requests(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={"nvidia_nim_min_request_interval_seconds": 3.0}
+    )
+    sleeps: list[float] = []
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=lambda **_kwargs: _make_mock_response(),
+            sleep_fn=sleeps.append,
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "first"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "second"}],
+        )
+        assert len(sleeps) == 1
+        assert 2.5 <= sleeps[0] <= 3.1
+    finally:
+        engine.dispose()
+
+
+def test_single_transient_outage_with_retries_does_not_trip_breaker(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={
+            "llm_max_retries": 3,
+            "circuit_breaker_max_consecutive_failures": 3,
+        }
+    )
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=lambda **_kwargs: (_ for _ in ()).throw(TimeoutError("transient")),
+            sleep_fn=lambda _s: None,
+        )
+        # Одна логічна помилка після 4 спроб (1 + 3 ретраї) не повинна одразу зривати Breaker
+        with pytest.raises(LLMProviderError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "test"}],
+            )
+    finally:
+        engine.dispose()
+
+
+def test_non_retryable_4xx_fails_fast_and_redacts_secret(tmp_data_dir: Path) -> None:
+    class AuthenticationError(Exception):
+        status_code = 401
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={
+            "llm_max_retries": 3,
+            "gemini_api_key": SecretStr("AIzaVerySecretTokenXYZ999"),
+        }
+    )
+    calls = 0
+
+    def _auth_fail(**_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise AuthenticationError("Invalid key AIzaVerySecretTokenXYZ999")
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_auth_fail,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="gemini/gemini-2.5-flash",
+                messages=[{"role": "user", "content": "test"}],
+            )
+        assert calls == 1
+        assert "AIzaVerySecretTokenXYZ999" not in str(exc_info.value)
+        assert "[REDACTED]" in str(exc_info.value)
+    finally:
+        engine.dispose()
+
+
+def test_safety_exception_and_structured_refusal_halt_without_retries(
+    tmp_data_dir: Path,
+) -> None:
+    class ContentPolicyViolationError(Exception):
+        status_code = 400
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: (_ for _ in ()).throw(
+                ContentPolicyViolationError("blocked by policy")
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(SafetyRefusalError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="openai/gpt-4o",
+                messages=[{"role": "user", "content": "test"}],
+            )
+
+        # Також перевіряємо message.refusal + фіксацію витрат до SafetyRefusalError
+        gateway._completion_fn = lambda **_kwargs: {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": "", "refusal": "Cannot comply"},
+                }
+            ],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        }
+        with pytest.raises(SafetyRefusalError) as refusal_exc:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="openai/gpt-4o",
+                messages=[{"role": "user", "content": "test"}],
+            )
+        assert refusal_exc.value.finish_reason == "refusal"
+
+        with get_session(engine) as session:
+            logs = session.exec(select(ApiUsageLog)).all()
+            assert len(logs) == 1
+            assert logs[0].input_tokens == 50
+    finally:
+        engine.dispose()
+
+
+def test_token_budget_precheck_and_unlock_reset(tmp_data_dir: Path) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(update={"circuit_breaker_token_budget_limit": 200})
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                prompt_tokens=150,
+                completion_tokens=100,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "test"}],
+            )
+        assert exc_info.value.reason == "token_budget_exceeded"
+
+        gateway.unlock_circuit_breaker(project_id)
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            prompt_tokens=80,
+            completion_tokens=40,
+        )
+        ok = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="test-model",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        assert ok.output_tokens == 40
+    finally:
+        engine.dispose()
+
+
+def test_cjk_repetition_loop_and_source_token_estimate_ratio(tmp_data_dir: Path) -> None:
+    cjk_phrase = "彼はその暗い部屋に入った。"
+    assert has_ngram_repetition_loop(cjk_phrase * 6, max_repeats=6) is True
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                content="унікальний переклад без жодного повторення речень",
+                prompt_tokens=5000,  # великий системний кеш/глосарій
+                completion_tokens=300,  # > 2.5x відносно 80 source_token_estimate
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "test"}],
+                source_token_estimate=80,
+            )
+        assert exc_info.value.reason == "output_ratio_exceeded"
+    finally:
+        engine.dispose()
+
+
+def test_estimate_cost_usd_uses_local_cost_map_without_importing_litellm() -> None:
+    was_loaded = "litellm" in sys.modules
+    batch_cost = LLMGateway.estimate_cost_usd(
+        "openai/gpt-4o-mini",
+        1000,
+        0,
+        500,
+        is_batch=True,
+    )
+    realtime_cost = LLMGateway.estimate_cost_usd(
+        "openai/gpt-4o-mini",
+        1000,
+        0,
+        500,
+        is_batch=False,
+    )
+    assert batch_cost > 0.0
+    assert pytest.approx(batch_cost * 2.0) == realtime_cost
+    if not was_loaded:
+        assert "litellm" not in sys.modules
+
+
+def test_load_litellm_enables_drop_params_and_fails_fast_on_unsupported(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    from app.services.llm_gateway import _load_litellm
+
+    fake_litellm = SimpleNamespace(drop_params=False)
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_litellm)
+    loaded = _load_litellm()
+    assert loaded is fake_litellm
+    assert loaded.drop_params is True
+
+    class UnsupportedParamsError(Exception):
+        pass
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(update={"llm_max_retries": 3})
+    calls = 0
+
+    def _fail_unsupported(**_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise UnsupportedParamsError("temperature unsupported")
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_fail_unsupported,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(LLMProviderError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="gemini/gemini-3.5-flash-lite",
+                messages=[{"role": "user", "content": "test"}],
+            )
+        assert calls == 1
+    finally:
+        engine.dispose()
+
+
+def test_watchdog_allows_stage1_and_short_chapter_reasoning_overhead(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                content='{"entities": [], "chapter_summary": "Пролог.", "flags": []}',
+                prompt_tokens=1500,
+                completion_tokens=662,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+        # На Етапі 1 навіть при 12 токенах оригіналу 662 токени JSON/reasoning не триплять breaker
+        s1_resp = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage1",
+            model="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            messages=[{"role": "user", "content": "Title"}],
+            source_token_estimate=12,
+        )
+        assert s1_resp.output_tokens == 662
+
+        # Для дуже коротких глав (<40 токенів) 662 токени на Stage 2 не триплять breaker
+        s2_short = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="test-model",
+            messages=[{"role": "user", "content": "Title"}],
+            source_token_estimate=12,
+        )
+        assert s2_short.output_tokens == 662
+
+        # Але аномальне роздування (>= 1000 токенів) навіть для короткої глави усе одно блокується
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            content="унікальний текст перекладу",
+            prompt_tokens=100,
+            completion_tokens=1200,
+        )
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "Title"}],
+                source_token_estimate=12,
+            )
+        assert exc_info.value.reason == "output_ratio_exceeded"
     finally:
         engine.dispose()

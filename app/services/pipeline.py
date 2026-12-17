@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import html
 import json
 import re
 from collections import Counter
@@ -24,6 +25,7 @@ from app.core.exceptions import (
     ManualEditProtectionError,
     PipelineError,
 )
+from app.core.schema_utils import build_strict_json_schema
 from app.db.models import (
     Chapter,
     ChapterRevision,
@@ -49,7 +51,12 @@ from app.services.llm_gateway import LLMGateway
 DEFAULT_CHUNK_MAX_CHARS: int = 11_000
 DEFAULT_CHUNK_OVERLAP_PARAGRAPHS: int = 2
 FUZZY_MATCH_THRESHOLD: float = 0.55
+MAX_SUMMARY_UPDATE_CHARS: int = 600
 
+_PARAGRAPH_SPLIT_RE: re.Pattern[str] = re.compile(r"\n\s*\n")
+_SENTENCE_END_RE: re.Pattern[str] = re.compile(
+    r"""(?:[.!?…]+[\"'”»’)\]}]*\s+|[。！？]+[\"'”»’」』）】》)\]]*\s*)"""
+)
 _FENCE_RE: re.Pattern[str] = re.compile(
     r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$",
     flags=re.DOTALL,
@@ -59,12 +66,54 @@ _BARE_AMP_RE: re.Pattern[str] = re.compile(
 )
 _XML_COMMENT_RE: re.Pattern[str] = re.compile(r"<!--.*?-->", flags=re.DOTALL)
 _FLAG_BLOCK_RE: re.Pattern[str] = re.compile(
-    r"<flag\b([^>]*?)(?:/>|>(.*?)</flag>)",
+    r"""<flag\b((?:"[^"]*"|'[^']*'|[^>"'/]|/(?!>))*)(?:/>|>(.*?)</flag>)""",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_FOOTNOTE_BLOCK_RE: re.Pattern[str] = re.compile(
+    r"""<footnote\b((?:"[^"]*"|'[^']*'|[^>"'/]|/(?!>))*)(?:/>|>(.*?)</footnote>)""",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_FLAG_SUBTAGS_RE: re.Pattern[str] = re.compile(
+    r"<(?:paragraph_index|level|quote|explanation)\b[^>]*>"
+    r".*?</(?:paragraph_index|level|quote|explanation)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_FOOTNOTE_MARKER_TAG_RE: re.Pattern[str] = re.compile(
+    r"<marker\b[^>]*>.*?</marker>",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _ATTR_RE: re.Pattern[str] = re.compile(
     r"""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
     flags=re.DOTALL,
+)
+_PROMPT_CLOSING_TAGS_RE: re.Pattern[str] = re.compile(
+    r"</\s*(source_text|draft_text|previous_context|reedit_directive)\s*>",
+    flags=re.IGNORECASE,
+)
+_EMPTY_INTENT_TOKENS: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "nil",
+        "n/a",
+        "na",
+        "no flags",
+        "no issues",
+        "no footnotes",
+        "empty",
+        "немає",
+        "нема",
+        "відсутні",
+        "відсутній",
+        "без зауважень",
+        "без приміток",
+        "без виносок",
+        "порожньо",
+        "-",
+        "—",
+        "–",
+        "[]",
+    }
 )
 
 
@@ -76,6 +125,23 @@ class ExtractedTermPayload(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     category: str = "other"
     gender_or_notes: str = ""
+
+
+class LLMFlagPayload(BaseModel):
+    """LLM-орієнтована схема прапорця без внутрішніх backend-полів."""
+
+    paragraph_index: int = Field(ge=0)
+    quote: str
+    level: Literal["warning", "critical"]
+    explanation: str
+
+
+class LLMStage1Output(BaseModel):
+    """Суворий JSON-контракт Етапу 1 для передачі у response_format LLM."""
+
+    terms: list[ExtractedTermPayload] = Field(default_factory=list)
+    chapter_summary: str
+    flags: list[LLMFlagPayload] = Field(default_factory=list)
 
 
 class FlagItem(BaseModel):
@@ -101,6 +167,18 @@ class Stage1Output(BaseModel):
     terms: list[ExtractedTermPayload] = Field(default_factory=list)
     chapter_summary: str
     flags: list[FlagItem] = Field(default_factory=list)
+
+
+def build_stage1_response_format() -> dict[str, Any]:
+    """Формує суворий response_format JSON Schema для Етапу 1 (OpenAI/Gemini strict)."""
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "stage1_output",
+            "strict": True,
+            "schema": build_strict_json_schema(LLMStage1Output),
+        },
+    }
 
 
 class Stage2Output(BaseModel):
@@ -139,14 +217,142 @@ class PipelineRunResult:
     flags: list[FlagItem]
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _split_paragraphs(text: str) -> list[str]:
-    return [para.strip() for para in text.split("\n\n") if para.strip()]
+    normalized = _normalize_newlines(text)
+    return [para.strip() for para in _PARAGRAPH_SPLIT_RE.split(normalized) if para.strip()]
 
 
-def _format_overlap(paragraphs: Sequence[str], overlap_paragraphs: int) -> str:
+def _format_overlap(
+    paragraphs: Sequence[str],
+    overlap_paragraphs: int,
+    *,
+    sep: str = "\n\n",
+) -> str:
     if not paragraphs or overlap_paragraphs <= 0:
         return ""
-    return "\n\n".join(paragraphs[-overlap_paragraphs:])
+    return sep.join(paragraphs[-overlap_paragraphs:])
+
+
+def _split_on_sentences(text: str) -> list[str]:
+    """Ділить наддовгий рядок по межах речень (латиниця/кирилиця та CJK)."""
+    sentences: list[str] = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        end = match.end()
+        piece = text[start:end].strip()
+        if piece:
+            sentences.append(piece)
+        start = end
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences or [text]
+
+
+def _pack_sentences(sentences: Sequence[str], max_chars: int) -> list[str]:
+    """Пакує речення у сегменти не довші за max_chars без безкінечних циклів."""
+    packed: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for sentence in sentences:
+        sep_len = 1 if current else 0
+        if current and current_len + sep_len + len(sentence) > max_chars:
+            packed.append(" ".join(current))
+            current = [sentence]
+            current_len = len(sentence)
+        else:
+            current.append(sentence)
+            current_len += sep_len + len(sentence)
+    if current:
+        packed.append(" ".join(current))
+    return packed
+
+
+def _expand_oversized_unit(unit: str, max_chars: int) -> list[str]:
+    """Розбиває наддовгий абзац по одиночних \\n або межах речень."""
+    if len(unit) <= max_chars:
+        return [unit]
+    lines = [ln.strip() for ln in unit.split("\n") if ln.strip()]
+    if len(lines) > 1:
+        expanded: list[str] = []
+        for ln in lines:
+            if len(ln) > max_chars:
+                expanded.extend(_pack_sentences(_split_on_sentences(ln), max_chars))
+            else:
+                expanded.append(ln)
+        return expanded
+    return _pack_sentences(_split_on_sentences(unit), max_chars)
+
+
+def _split_units_for_chunking(text: str, max_chars: int) -> tuple[list[str], str]:
+    """Витягує одиниці чанкінгу та роздільник (підтримка одиночного \\n і довгих рядків)."""
+    paragraphs = _split_paragraphs(text)
+    if not paragraphs:
+        return [], "\n\n"
+
+    if len(paragraphs) == 1 and len(paragraphs[0]) > max_chars:
+        sep = "\n" if "\n" in paragraphs[0] else " "
+        return _expand_oversized_unit(paragraphs[0], max_chars), sep
+
+    units: list[str] = []
+    for para in paragraphs:
+        units.extend(_expand_oversized_unit(para, max_chars))
+    return units, "\n\n"
+
+
+def _group_units_into_slices(
+    units: Sequence[str],
+    max_chars: int,
+    sep: str,
+) -> list[tuple[int, list[str]]]:
+    """Групує одиниці тексту у зрізи (start_idx, slice_units) у межах max_chars."""
+    slices: list[tuple[int, list[str]]] = []
+    current: list[str] = []
+    current_len = 0
+    start_idx = 0
+    sep_size = len(sep)
+
+    for idx, unit in enumerate(units):
+        sep_len = sep_size if current else 0
+        if current and current_len + sep_len + len(unit) > max_chars:
+            slices.append((start_idx, current))
+            current = [unit]
+            current_len = len(unit)
+            start_idx = idx
+        else:
+            current.append(unit)
+            current_len += sep_len + len(unit)
+
+    if current:
+        slices.append((start_idx, current))
+    return slices
+
+
+def _slices_to_chunks(
+    slices: Sequence[tuple[int, list[str]]],
+    overlap_paragraphs: int,
+    sep: str,
+) -> list[TextChunk]:
+    """Перетворює зрізи одиниць у список TextChunk із контекстом перекриття."""
+    overlap_count = max(0, overlap_paragraphs)
+    chunks: list[TextChunk] = []
+    prev_units: list[str] = []
+    for idx, (start_idx, slice_units) in enumerate(slices):
+        chunks.append(
+            TextChunk(
+                index=idx,
+                text=sep.join(slice_units),
+                overlap_context=_format_overlap(prev_units, overlap_count, sep=sep),
+                start_paragraph_index=start_idx,
+            )
+        )
+        if slice_units:
+            prev_units = slice_units
+    return chunks
 
 
 def split_into_chunks(
@@ -155,11 +361,10 @@ def split_into_chunks(
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     overlap_paragraphs: int = DEFAULT_CHUNK_OVERLAP_PARAGRAPHS,
 ) -> list[TextChunk]:
-    """Ділить текст по межах абзаців (\\n\\n) із перекриттям останніх N абзаців."""
+    """Ділить текст по абзацах (з fallback на \\n та речення) із перекриттям контексту."""
     if max_chars <= 0:
         raise ValueError("max_chars має бути додатним числом.")
 
-    overlap_count = max(0, overlap_paragraphs)
     if len(text) <= max_chars:
         return [
             TextChunk(
@@ -170,45 +375,114 @@ def split_into_chunks(
             )
         ]
 
-    paragraphs = _split_paragraphs(text)
-    if not paragraphs:
+    units, sep = _split_units_for_chunking(text, max_chars)
+    if not units:
         return [TextChunk(index=0, text=text, overlap_context="", start_paragraph_index=0)]
 
-    chunks: list[TextChunk] = []
-    current_paras: list[str] = []
-    current_len = 0
-    start_idx = 0
-    prev_paras: list[str] = []
+    slices = _group_units_into_slices(units, max_chars, sep)
+    return _slices_to_chunks(slices, overlap_paragraphs, sep)
 
-    for idx, para in enumerate(paragraphs):
-        sep_len = 2 if current_paras else 0
-        if current_paras and current_len + sep_len + len(para) > max_chars:
-            chunks.append(
-                TextChunk(
-                    index=len(chunks),
-                    text="\n\n".join(current_paras),
-                    overlap_context=_format_overlap(prev_paras, overlap_count),
-                    start_paragraph_index=start_idx,
-                )
-            )
-            prev_paras = current_paras
-            current_paras = [para]
-            current_len = len(para)
-            start_idx = idx
-        else:
-            current_paras.append(para)
-            current_len += sep_len + len(para)
 
-    if current_paras:
-        chunks.append(
-            TextChunk(
-                index=len(chunks),
-                text="\n\n".join(current_paras),
-                overlap_context=_format_overlap(prev_paras, overlap_count),
-                start_paragraph_index=start_idx,
-            )
+def _cumulative_char_lengths(units: Sequence[str], sep_len: int) -> list[int]:
+    cum = [0]
+    for idx, unit in enumerate(units):
+        extra = sep_len if idx > 0 else 0
+        cum.append(cum[-1] + extra + len(unit))
+    return cum
+
+
+def _cumulative_anchor_counts(units: Sequence[str]) -> list[Counter[str]]:
+    cum: list[Counter[str]] = [Counter()]
+    for unit in units:
+        next_counts = cum[-1].copy()
+        next_counts.update(IMG_ANCHOR_RE.findall(unit))
+        cum.append(next_counts)
+    return cum
+
+
+def _pairs_preserve_anchors(
+    raw_text: str,
+    draft_text: str,
+    pairs: Sequence[tuple[TextChunk, TextChunk]],
+) -> bool:
+    raw_total = Counter(IMG_ANCHOR_RE.findall(raw_text))
+    draft_total = Counter(IMG_ANCHOR_RE.findall(draft_text))
+    if not raw_total or raw_total != draft_total:
+        return True
+    return all(
+        Counter(IMG_ANCHOR_RE.findall(rc.text)) == Counter(IMG_ANCHOR_RE.findall(dc.text))
+        for rc, dc in pairs
+    )
+
+
+def _align_driver_and_partner(
+    *,
+    driver_slices: Sequence[tuple[int, list[str]]],
+    driver_sep: str,
+    partner_units: Sequence[str],
+    partner_sep: str,
+    overlap_paragraphs: int,
+    require_non_empty_partner: bool,
+    enforce_anchors: bool,
+) -> tuple[list[TextChunk], list[TextChunk]]:
+    """Вирівнює одиниці партнера за пропорційним зміщенням символів і якорями [[IMG:xxx]]."""
+    driver_texts = [driver_sep.join(units) for _, units in driver_slices]
+    driver_cum_chars = _cumulative_char_lengths(driver_texts, len(driver_sep))
+    partner_cum_chars = _cumulative_char_lengths(partner_units, len(partner_sep))
+    total_driver = max(1, driver_cum_chars[-1])
+    total_partner = max(1, partner_cum_chars[-1])
+
+    driver_cum_anchors = _cumulative_anchor_counts(driver_texts)
+    partner_cum_anchors = _cumulative_anchor_counts(partner_units)
+
+    final_driver: list[tuple[int, list[str]]] = []
+    final_partner: list[tuple[int, list[str]]] = []
+    cur_start, cur_units = driver_slices[0][0], list(driver_slices[0][1])
+    prev_j = 0
+    total_partner_units = len(partner_units)
+    num_chunks = len(driver_slices)
+
+    for b in range(1, num_chunks):
+        target_ratio = driver_cum_chars[b] / total_driver
+        min_j = prev_j + 1 if require_non_empty_partner else prev_j
+        max_j = total_partner_units - 1 if require_non_empty_partner else total_partner_units
+        if min_j > max_j:
+            cur_units.extend(driver_slices[b][1])
+            continue
+
+        candidates = list(range(min_j, max_j + 1))
+        if enforce_anchors:
+            target_anchors = driver_cum_anchors[b]
+            candidates = [j for j in candidates if partner_cum_anchors[j] == target_anchors]
+            if not candidates:
+                cur_units.extend(driver_slices[b][1])
+                continue
+
+        if not require_non_empty_partner:
+            remaining_after = num_chunks - 1 - b
+            if (total_partner_units - prev_j) > remaining_after + 1:
+                pref_min = prev_j + 1
+                pref_max = total_partner_units - remaining_after - 1
+                preferred = [j for j in candidates if pref_min <= j <= pref_max]
+                if preferred:
+                    candidates = preferred
+
+        best_j = min(
+            candidates,
+            key=lambda j: (abs(partner_cum_chars[j] / total_partner - target_ratio), j),
         )
-    return chunks
+        final_driver.append((cur_start, cur_units))
+        final_partner.append((prev_j, list(partner_units[prev_j:best_j])))
+        cur_start = driver_slices[b][0]
+        cur_units = list(driver_slices[b][1])
+        prev_j = best_j
+
+    final_driver.append((cur_start, cur_units))
+    final_partner.append((prev_j, list(partner_units[prev_j:])))
+    return (
+        _slices_to_chunks(final_driver, overlap_paragraphs, driver_sep),
+        _slices_to_chunks(final_partner, overlap_paragraphs, partner_sep),
+    )
 
 
 def _pair_chunks_for_stage3(
@@ -218,7 +492,7 @@ def _pair_chunks_for_stage3(
     max_chars: int,
     overlap_paragraphs: int,
 ) -> list[tuple[TextChunk, TextChunk]]:
-    """Формує узгоджені пари чанків (raw, draft) для Етапу 3."""
+    """Формує узгоджені пари чанків (raw, draft) при перевищенні max_chars будь-якої сторони."""
     if len(raw_text) <= max_chars and len(draft_text) <= max_chars:
         return [
             (
@@ -227,38 +501,67 @@ def _pair_chunks_for_stage3(
             )
         ]
 
-    raw_paras = _split_paragraphs(raw_text)
-    draft_paras = _split_paragraphs(draft_text)
-    if raw_paras and len(raw_paras) == len(draft_paras):
-        return _lockstep_chunk_pairs(raw_paras, draft_paras, max_chars, overlap_paragraphs)
+    raw_units, raw_sep = _split_units_for_chunking(raw_text, max_chars)
+    draft_units, draft_sep = _split_units_for_chunking(draft_text, max_chars)
+    if raw_units and len(raw_units) == len(draft_units):
+        lockstep = _lockstep_chunk_pairs(
+            raw_units,
+            draft_units,
+            max_chars,
+            overlap_paragraphs,
+            raw_sep=raw_sep,
+            draft_sep=draft_sep,
+        )
+        if _pairs_preserve_anchors(raw_text, draft_text, lockstep):
+            return lockstep
 
-    raw_chunks = split_into_chunks(
-        raw_text, max_chars=max_chars, overlap_paragraphs=overlap_paragraphs
+    raw_slices = _group_units_into_slices(raw_units, max_chars, raw_sep)
+    draft_slices = _group_units_into_slices(draft_units, max_chars, draft_sep)
+    raw_anchors = Counter(IMG_ANCHOR_RE.findall(raw_text))
+    draft_anchors = Counter(IMG_ANCHOR_RE.findall(draft_text))
+    enforce_anchors = bool(raw_anchors) and raw_anchors == draft_anchors
+
+    drive_by_draft = len(draft_slices) > len(raw_slices) or (
+        len(draft_slices) == len(raw_slices) and len(draft_text) >= len(raw_text)
     )
-    if len(raw_chunks) <= 1 or len(draft_paras) < len(raw_chunks):
+    if drive_by_draft:
+        if len(draft_slices) <= 1:
+            return [
+                (
+                    TextChunk(index=0, text=raw_text, overlap_context="", start_paragraph_index=0),
+                    TextChunk(
+                        index=0, text=draft_text, overlap_context="", start_paragraph_index=0
+                    ),
+                )
+            ]
+        draft_chunks, raw_chunks = _align_driver_and_partner(
+            driver_slices=draft_slices,
+            driver_sep=draft_sep,
+            partner_units=raw_units,
+            partner_sep=raw_sep,
+            overlap_paragraphs=overlap_paragraphs,
+            require_non_empty_partner=False,
+            enforce_anchors=enforce_anchors,
+        )
+        return list(zip(raw_chunks, draft_chunks, strict=True))
+
+    if len(raw_slices) <= 1:
         return [
             (
                 TextChunk(index=0, text=raw_text, overlap_context="", start_paragraph_index=0),
                 TextChunk(index=0, text=draft_text, overlap_context="", start_paragraph_index=0),
             )
         ]
-
-    pairs: list[tuple[TextChunk, TextChunk]] = []
-    total_draft = len(draft_paras)
-    prev_slice: list[str] = []
-    for idx, raw_chunk in enumerate(raw_chunks):
-        start_d = (idx * total_draft) // len(raw_chunks)
-        end_d = ((idx + 1) * total_draft) // len(raw_chunks)
-        seg = draft_paras[start_d:end_d]
-        draft_chunk = TextChunk(
-            index=idx,
-            text="\n\n".join(seg),
-            overlap_context=_format_overlap(prev_slice, overlap_paragraphs),
-            start_paragraph_index=start_d,
-        )
-        pairs.append((raw_chunk, draft_chunk))
-        prev_slice = seg
-    return pairs
+    raw_chunks, draft_chunks = _align_driver_and_partner(
+        driver_slices=raw_slices,
+        driver_sep=raw_sep,
+        partner_units=draft_units,
+        partner_sep=draft_sep,
+        overlap_paragraphs=overlap_paragraphs,
+        require_non_empty_partner=True,
+        enforce_anchors=enforce_anchors,
+    )
+    return list(zip(raw_chunks, draft_chunks, strict=True))
 
 
 def _lockstep_chunk_pairs(
@@ -266,6 +569,9 @@ def _lockstep_chunk_pairs(
     draft_paras: list[str],
     max_chars: int,
     overlap_paragraphs: int,
+    *,
+    raw_sep: str = "\n\n",
+    draft_sep: str = "\n\n",
 ) -> list[tuple[TextChunk, TextChunk]]:
     pairs: list[tuple[TextChunk, TextChunk]] = []
     cur_raw: list[str] = []
@@ -277,23 +583,28 @@ def _lockstep_chunk_pairs(
     prev_draft: list[str] = []
 
     for idx, (rp, dp) in enumerate(zip(raw_paras, draft_paras, strict=True)):
-        sep = 2 if cur_raw else 0
-        exceeds = (raw_len + sep + len(rp) > max_chars) or (
-            draft_len + sep + len(dp) > max_chars
+        r_sep = len(raw_sep) if cur_raw else 0
+        d_sep = len(draft_sep) if cur_draft else 0
+        exceeds = (raw_len + r_sep + len(rp) > max_chars) or (
+            draft_len + d_sep + len(dp) > max_chars
         )
         if cur_raw and exceeds:
             pairs.append(
                 (
                     TextChunk(
                         index=len(pairs),
-                        text="\n\n".join(cur_raw),
-                        overlap_context=_format_overlap(prev_raw, overlap_paragraphs),
+                        text=raw_sep.join(cur_raw),
+                        overlap_context=_format_overlap(
+                            prev_raw, overlap_paragraphs, sep=raw_sep
+                        ),
                         start_paragraph_index=start_idx,
                     ),
                     TextChunk(
                         index=len(pairs),
-                        text="\n\n".join(cur_draft),
-                        overlap_context=_format_overlap(prev_draft, overlap_paragraphs),
+                        text=draft_sep.join(cur_draft),
+                        overlap_context=_format_overlap(
+                            prev_draft, overlap_paragraphs, sep=draft_sep
+                        ),
                         start_paragraph_index=start_idx,
                     ),
                 )
@@ -305,27 +616,38 @@ def _lockstep_chunk_pairs(
         else:
             cur_raw.append(rp)
             cur_draft.append(dp)
-            raw_len += sep + len(rp)
-            draft_len += sep + len(dp)
+            raw_len += r_sep + len(rp)
+            draft_len += d_sep + len(dp)
 
     if cur_raw:
         pairs.append(
             (
                 TextChunk(
                     index=len(pairs),
-                    text="\n\n".join(cur_raw),
-                    overlap_context=_format_overlap(prev_raw, overlap_paragraphs),
+                    text=raw_sep.join(cur_raw),
+                    overlap_context=_format_overlap(prev_raw, overlap_paragraphs, sep=raw_sep),
                     start_paragraph_index=start_idx,
                 ),
                 TextChunk(
                     index=len(pairs),
-                    text="\n\n".join(cur_draft),
-                    overlap_context=_format_overlap(prev_draft, overlap_paragraphs),
+                    text=draft_sep.join(cur_draft),
+                    overlap_context=_format_overlap(prev_draft, overlap_paragraphs, sep=draft_sep),
                     start_paragraph_index=start_idx,
                 ),
             )
         )
     return pairs
+
+
+def _is_empty_intent_text(text: str) -> bool:
+    """Повертає True для нешкідливих порожніх маркерів ('none', 'немає', '-', '[]' тощо)."""
+    normalized = text.strip().lower().rstrip(".!").strip()
+    return not normalized or normalized in _EMPTY_INTENT_TOKENS
+
+
+def _sanitize_xml_delimiter_content(text: str) -> str:
+    """Нейтралізує літеральні закриваючі теги промпту в недовіреному тексті (OWASP LLM01)."""
+    return _PROMPT_CLOSING_TAGS_RE.sub(r"&lt;/\1&gt;", text)
 
 
 def _strip_markdown_fences(raw_text: str) -> str:
@@ -354,7 +676,7 @@ def _parse_xml_root_safe(xml_fragment: str) -> Element:
 def _child_text(elem: Element, child_name: str) -> str | None:
     for child in elem:
         if child.tag.lower() == child_name.lower():
-            return (child.text or "").strip()
+            return "".join(child.itertext()).strip()
     return None
 
 
@@ -383,6 +705,14 @@ def _flag_from_element(elem: Element) -> FlagItem:
         raise LLMOutputParseError(f"Некоректні дані <flag>: {exc}") from exc
 
 
+def _parse_attrs_map(attr_str: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for am in _ATTR_RE.finditer(attr_str):
+        raw_val = am.group(2) if am.group(2) is not None else am.group(3)
+        attrs[am.group(1).lower()] = html.unescape(raw_val)
+    return attrs
+
+
 def _parse_flags_regex_fallback(body: str) -> list[FlagItem]:
     matches = list(_FLAG_BLOCK_RE.finditer(body))
     if not matches:
@@ -391,16 +721,18 @@ def _parse_flags_regex_fallback(body: str) -> list[FlagItem]:
     items: list[FlagItem] = []
     for match in matches:
         attr_str, inner = match.group(1), match.group(2) or ""
-        attrs: dict[str, str] = {}
-        for am in _ATTR_RE.finditer(attr_str):
-            attrs[am.group(1).lower()] = am.group(2) if am.group(2) is not None else am.group(3)
+        attrs = _parse_attrs_map(attr_str)
 
         quote_val = attrs.get("quote")
         if quote_val is None:
-            quote_val = (_extract_tag_content(inner, "quote") or "").strip()
+            quote_val = html.unescape((_extract_tag_content(inner, "quote") or "").strip())
         expl_val = attrs.get("explanation")
         if expl_val is None:
-            expl_val = (_extract_tag_content(inner, "explanation") or "").strip()
+            expl_tag = _extract_tag_content(inner, "explanation")
+            if expl_tag is not None:
+                expl_val = html.unescape(expl_tag.strip())
+            else:
+                expl_val = html.unescape(_FLAG_SUBTAGS_RE.sub("", inner).strip())
         para_raw = attrs.get("paragraph_index") or (
             _extract_tag_content(inner, "paragraph_index") or ""
         ).strip()
@@ -426,12 +758,37 @@ def _parse_flags_regex_fallback(body: str) -> list[FlagItem]:
     return items
 
 
+def _parse_footnotes_regex_fallback(body: str) -> list[FootnoteItem]:
+    matches = list(_FOOTNOTE_BLOCK_RE.finditer(body))
+    if not matches:
+        raise LLMOutputParseError("Не вдалося розпізнати жодного <footnote> у блоці <footnotes>.")
+
+    items: list[FootnoteItem] = []
+    for match in matches:
+        attr_str, inner = match.group(1), match.group(2) or ""
+        attrs = _parse_attrs_map(attr_str)
+
+        marker = (attrs.get("marker") or (_extract_tag_content(inner, "marker") or "")).strip()
+        text_val = attrs.get("text")
+        if text_val is None:
+            text_tag = _extract_tag_content(inner, "text")
+            if text_tag is not None:
+                text_val = html.unescape(text_tag.strip())
+            else:
+                text_val = html.unescape(_FOOTNOTE_MARKER_TAG_RE.sub("", inner).strip())
+        text = text_val.strip()
+        if not marker or not text:
+            raise LLMOutputParseError("Тег <footnote> повинен містити marker і текст.")
+        items.append(FootnoteItem(marker=marker, text=text))
+    return items
+
+
 def _parse_flags_block(raw_block: str | None) -> list[FlagItem]:
     if raw_block is None:
         return []
     body = _strip_markdown_fences(raw_block)
     cleaned_no_comments = _XML_COMMENT_RE.sub("", body).strip()
-    if not cleaned_no_comments:
+    if _is_empty_intent_text(cleaned_no_comments):
         return []
 
     if cleaned_no_comments.startswith("["):
@@ -460,12 +817,30 @@ def _parse_flags_block(raw_block: str | None) -> list[FlagItem]:
     return flags
 
 
+def _extract_footnote_text(child: Element) -> str:
+    attr_text = child.attrib.get("text")
+    if attr_text is not None:
+        return attr_text.strip()
+    child_text = _child_text(child, "text")
+    if child_text is not None:
+        return child_text
+    if child.attrib.get("marker") is None and _child_text(child, "marker") is not None:
+        parts = [child.text or ""]
+        for sub in child:
+            if sub.tag.lower() != "marker":
+                parts.append("".join(sub.itertext()))
+            if sub.tail:
+                parts.append(sub.tail)
+        return "".join(parts).strip()
+    return "".join(child.itertext()).strip()
+
+
 def _parse_footnotes_block(raw_block: str | None) -> list[FootnoteItem]:
     if raw_block is None:
         return []
     body = _strip_markdown_fences(raw_block)
     cleaned_no_comments = _XML_COMMENT_RE.sub("", body).strip()
-    if not cleaned_no_comments:
+    if _is_empty_intent_text(cleaned_no_comments):
         return []
 
     if cleaned_no_comments.startswith("["):
@@ -479,8 +854,10 @@ def _parse_footnotes_block(raw_block: str | None) -> list[FootnoteItem]:
 
     try:
         root = _parse_xml_root_safe(cleaned_no_comments)
-    except (DefusedXmlException, ParseError) as exc:
-        raise LLMOutputParseError(f"Некоректний XML у <footnotes>: {exc}") from exc
+    except DefusedXmlException as exc:
+        raise LLMOutputParseError(f"Небезпечний XML у <footnotes>: {exc}") from exc
+    except ParseError:
+        return _parse_footnotes_regex_fallback(cleaned_no_comments)
 
     if root.text and root.text.strip():
         raise LLMOutputParseError("Нерозпізнаний текст у блоці <footnotes>.")
@@ -490,7 +867,7 @@ def _parse_footnotes_block(raw_block: str | None) -> list[FootnoteItem]:
         if child.tag.lower() != "footnote" or (child.tail and child.tail.strip()):
             raise LLMOutputParseError(f"Неочікуваний елемент у <footnotes>: <{child.tag}>.")
         marker = (child.attrib.get("marker") or _child_text(child, "marker") or "").strip()
-        text = (child.attrib.get("text") or _child_text(child, "text") or child.text or "").strip()
+        text = _extract_footnote_text(child)
         if not marker or not text:
             raise LLMOutputParseError("Тег <footnote> повинен містити marker і текст.")
         items.append(FootnoteItem(marker=marker, text=text))
@@ -503,9 +880,22 @@ def parse_stage1_json(raw_text: str) -> Stage1Output:
     if not cleaned:
         raise LLMOutputParseError("Порожня відповідь LLM на Етапі 1.")
     try:
-        return Stage1Output.model_validate_json(cleaned)
+        llm_output = LLMStage1Output.model_validate_json(cleaned)
     except ValidationError as exc:
         raise LLMOutputParseError(f"Некоректний JSON Етапу 1: {exc}") from exc
+    return Stage1Output(
+        terms=llm_output.terms,
+        chapter_summary=llm_output.chapter_summary,
+        flags=[
+            FlagItem(
+                paragraph_index=flag.paragraph_index,
+                quote=flag.quote,
+                level=flag.level,
+                explanation=flag.explanation,
+            )
+            for flag in llm_output.flags
+        ],
+    )
 
 
 def parse_stage2_xml(raw_text: str) -> Stage2Output:
@@ -527,7 +917,11 @@ def parse_stage3_xml(raw_text: str) -> Stage3Output:
     footnotes = _parse_footnotes_block(_extract_tag_content(raw_text, "footnotes"))
     flags = _parse_flags_block(_extract_tag_content(raw_text, "flags"))
     raw_summary = _extract_tag_content(raw_text, "summary_update")
-    summary_update = raw_summary.strip() if raw_summary and raw_summary.strip() else None
+    summary_update = (
+        raw_summary.strip()
+        if raw_summary is not None and not _is_empty_intent_text(raw_summary)
+        else None
+    )
 
     return Stage3Output(
         edited_text=raw_edited.strip(),
@@ -538,20 +932,30 @@ def parse_stage3_xml(raw_text: str) -> Stage3Output:
 
 
 def validate_media_anchors(source_text: str, output_text: str) -> None:
-    """Перевіряє 100% збереження всіх якорів [[IMG:xxx]] між джерелом та результатом."""
+    """Перевіряє сувору рівність мультимножин якорів [[IMG:xxx]] (без втрат і дублювань)."""
     source_counts = Counter(IMG_ANCHOR_RE.findall(source_text))
-    if not source_counts:
+    output_counts = Counter(IMG_ANCHOR_RE.findall(output_text))
+    if output_counts == source_counts:
         return
 
-    output_counts = Counter(IMG_ANCHOR_RE.findall(output_text))
     missing = [
         anchor for anchor, expected in source_counts.items() if output_counts[anchor] < expected
     ]
+    extra = [
+        anchor
+        for anchor, actual in output_counts.items()
+        if actual > source_counts.get(anchor, 0)
+    ]
+    details: list[str] = []
     if missing:
-        raise AnchorIntegrityError(
-            f"Втрачено або пошкоджено якорі ілюстрацій: {', '.join(missing)}",
-            missing_anchors=tuple(missing),
-        )
+        details.append(f"втрачено: {', '.join(missing)}")
+    if extra:
+        details.append(f"зайві/дубльовані: {', '.join(extra)}")
+
+    raise AnchorIntegrityError(
+        f"Порушено цілісність якорів ілюстрацій ({'; '.join(details)}).",
+        missing_anchors=tuple(missing),
+    )
 
 
 def _fuzzy_paragraph_ratio(quote_lower: str, para_lower: str) -> float:
@@ -568,7 +972,7 @@ def _fuzzy_paragraph_ratio(quote_lower: str, para_lower: str) -> float:
 
 
 def align_flags_to_paragraphs(text: str, flags: Sequence[FlagItem]) -> list[FlagItem]:
-    """Прив'язує цитати сумнівів до реальних індексів абзаців (exact + difflib fallback)."""
+    """Прив'язує цитати сумнівів до найближчого реального абзацу (exact + difflib fallback)."""
     if not flags:
         return []
 
@@ -580,39 +984,114 @@ def align_flags_to_paragraphs(text: str, flags: Sequence[FlagItem]) -> list[Flag
         matched_idx: int | None = None
 
         if paragraphs and quote:
-            if 0 <= flag.paragraph_index < len(paragraphs) and quote in paragraphs[
-                flag.paragraph_index
-            ]:
-                matched_idx = flag.paragraph_index
+            exact_matches = [idx for idx, para in enumerate(paragraphs) if quote in para]
+            if exact_matches:
+                matched_idx = min(
+                    exact_matches,
+                    key=lambda idx: (abs(idx - flag.paragraph_index), idx),
+                )
             else:
-                for idx, para in enumerate(paragraphs):
-                    if quote in para:
-                        matched_idx = idx
-                        break
-
-            if matched_idx is None:
                 quote_lower = quote.lower()
-                best_ratio = 0.0
-                best_idx: int | None = None
-                for idx, para in enumerate(paragraphs):
-                    score = _fuzzy_paragraph_ratio(quote_lower, para.lower())
-                    if score > best_ratio:
-                        best_ratio = score
-                        best_idx = idx
-                if best_idx is not None and best_ratio >= FUZZY_MATCH_THRESHOLD:
-                    matched_idx = best_idx
+                fuzzy_candidates = [
+                    (idx, score)
+                    for idx, para in enumerate(paragraphs)
+                    if (score := _fuzzy_paragraph_ratio(quote_lower, para.lower()))
+                    >= FUZZY_MATCH_THRESHOLD
+                ]
+                if fuzzy_candidates:
+                    max_score = max(score for _, score in fuzzy_candidates)
+                    near_best = [
+                        (idx, score)
+                        for idx, score in fuzzy_candidates
+                        if score >= max_score - 0.05
+                    ]
+                    matched_idx = min(
+                        near_best,
+                        key=lambda item: (abs(item[0] - flag.paragraph_index), -item[1], item[0]),
+                    )[0]
 
         aligned.append(flag.model_copy(update={"matched_paragraph_index": matched_idx}))
 
     return aligned
 
 
-def _wrap_xml_section(tag: str, content: str, *, empty_placeholder: str = "") -> str:
-    stripped = content.strip()
-    if stripped.lower().startswith(f"<{tag}"):
+def _wrap_xml_section(
+    tag: str,
+    content: str,
+    *,
+    empty_placeholder: str = "",
+    allow_prewrapped: bool = False,
+) -> str:
+    stripped = _sanitize_xml_delimiter_content(content.strip())
+    if allow_prewrapped and stripped.lower().startswith(f"<{tag}"):
         return stripped
     body = stripped if stripped else empty_placeholder
     return f"<{tag}>\n{body}\n</{tag}>" if body else f"<{tag}></{tag}>"
+
+
+def _load_existing_footnotes(footnotes_json: str) -> list[FootnoteItem]:
+    """Безпечно десеріалізує існуючі виноски глави з JSON."""
+    try:
+        raw = json.loads(footnotes_json or "[]")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    items: list[FootnoteItem] = []
+    for entry in raw:
+        try:
+            items.append(FootnoteItem.model_validate(entry))
+        except ValidationError:
+            continue
+    return items
+
+
+def _format_footnotes_prompt_xml(footnotes: Sequence[FootnoteItem]) -> str:
+    """Форматує існуючі виноски глави в XML-блок <footnotes> для промпту перередактури."""
+    if not footnotes:
+        return ""
+    lines = ["<footnotes>"]
+    for fn in footnotes:
+        safe_marker = _sanitize_xml_delimiter_content(fn.marker).replace('"', "&quot;")
+        safe_text = _sanitize_xml_delimiter_content(fn.text)
+        lines.append(f'<footnote marker="{safe_marker}">{safe_text}</footnote>')
+    lines.append("</footnotes>")
+    return "\n".join(lines)
+
+
+def _merge_stage3_summaries(
+    summary_parts: Sequence[str],
+    *,
+    max_chars: int = MAX_SUMMARY_UPDATE_CHARS,
+) -> str | None:
+    """Об'єднує оновлення саммарі з чанків Етапу 3 у стислий підсумок (<= max_chars)."""
+    cleaned = [part.strip() for part in summary_parts if part and part.strip()]
+    if not cleaned:
+        return None
+    if len(cleaned) == 1:
+        single = cleaned[0]
+        return single if len(single) <= max_chars else single[: max_chars - 1].rstrip() + "…"
+
+    joined = " ".join(cleaned)
+    if len(joined) <= max_chars:
+        return joined
+
+    selected: list[str] = []
+    total_len = 0
+    for part in reversed(cleaned):
+        sep_len = 1 if selected else 0
+        if selected and total_len + sep_len + len(part) > max_chars:
+            break
+        if not selected and len(part) > max_chars:
+            return part[: max_chars - 1].rstrip() + "…"
+        selected.append(part)
+        total_len += sep_len + len(part)
+    selected.reverse()
+    return " ".join(selected)
+
+
+def _estimate_source_tokens(text: str) -> int:
+    return max(1, len(text) // 3)
 
 
 _ParsedT = TypeVar("_ParsedT")
@@ -681,14 +1160,8 @@ class PipelineOrchestrator:
             model=model,
             messages=messages,
             parser_fn=parse_stage1_json,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "stage1_output",
-                    "strict": True,
-                    "schema": Stage1Output.model_json_schema(),
-                },
-            },
+            response_format=build_stage1_response_format(),
+            source_token_estimate=_estimate_source_tokens(chapter.raw_text),
         )
 
         aligned_flags = align_flags_to_paragraphs(chapter.raw_text, parsed.flags)
@@ -702,11 +1175,17 @@ class PipelineOrchestrator:
             )
             for t in parsed.terms
         ]
+        summary = parsed.chapter_summary.strip()
+        self._persist_stage1_result(
+            project_id,
+            chapter_id,
+            summary,
+            aligned_flags,
+            force_overwrite=force_overwrite,
+        )
         self._glossary_service.upsert_extracted_terms(
             project_id, chapter.chapter_number, term_inputs
         )
-        summary = parsed.chapter_summary.strip()
-        self._persist_stage1_result(project_id, chapter_id, summary, aligned_flags)
         return Stage1Output(terms=parsed.terms, chapter_summary=summary, flags=aligned_flags)
 
     def run_stage2(
@@ -735,6 +1214,7 @@ class PipelineOrchestrator:
         )
         translated_parts: list[str] = []
         raw_flags: list[FlagItem] = []
+        output_para_offset = 0
 
         for chunk in chunks:
             messages = self._build_chunk_messages(
@@ -750,9 +1230,14 @@ class PipelineOrchestrator:
                 model=model,
                 messages=messages,
                 parser_fn=parse_stage2_xml,
+                source_token_estimate=_estimate_source_tokens(chunk.text),
+            )
+            self._validate_anchors_or_record(
+                project_id, chapter_id, chunk.text, parsed.translation
             )
             translated_parts.append(parsed.translation)
-            raw_flags.extend(_offset_flags(parsed.flags, chunk.start_paragraph_index))
+            raw_flags.extend(_offset_flags(parsed.flags, output_para_offset))
+            output_para_offset += len(_split_paragraphs(parsed.translation))
 
         merged_translation = "\n\n".join(part for part in translated_parts if part)
         return self._persist_stage2_result(
@@ -763,6 +1248,7 @@ class PipelineOrchestrator:
             raw_flags=raw_flags,
             model=model,
             change_reason=change_reason,
+            force_overwrite=force_overwrite,
         )
 
     def run_stage3(
@@ -799,6 +1285,7 @@ class PipelineOrchestrator:
         all_footnotes: list[FootnoteItem] = []
         summary_parts: list[str] = []
         raw_flags: list[FlagItem] = []
+        output_para_offset = 0
 
         for raw_chunk, draft_chunk in chunk_pairs:
             messages = self._build_chunk_messages(
@@ -808,6 +1295,9 @@ class PipelineOrchestrator:
                 raw_chunk=raw_chunk,
                 draft_chunk=draft_chunk,
             )
+            estimate_text = (
+                draft_chunk.text if len(draft_chunk.text) >= len(raw_chunk.text) else raw_chunk.text
+            )
             parsed = self._complete_and_parse(
                 project_id=project_id,
                 chapter_id=chapter_id,
@@ -815,15 +1305,20 @@ class PipelineOrchestrator:
                 model=model,
                 messages=messages,
                 parser_fn=parse_stage3_xml,
+                source_token_estimate=_estimate_source_tokens(estimate_text),
+            )
+            self._validate_anchors_or_record(
+                project_id, chapter_id, draft_chunk.text, parsed.edited_text
             )
             edited_parts.append(parsed.edited_text)
             all_footnotes.extend(parsed.footnotes)
             if parsed.summary_update:
                 summary_parts.append(parsed.summary_update)
-            raw_flags.extend(_offset_flags(parsed.flags, draft_chunk.start_paragraph_index))
+            raw_flags.extend(_offset_flags(parsed.flags, output_para_offset))
+            output_para_offset += len(_split_paragraphs(parsed.edited_text))
 
         merged_edited = "\n\n".join(part for part in edited_parts if part)
-        merged_summary = " ".join(summary_parts).strip() or None
+        merged_summary = _merge_stage3_summaries(summary_parts)
         return self._persist_stage3_result(
             chapter_id=chapter_id,
             project_id=project_id,
@@ -834,6 +1329,7 @@ class PipelineOrchestrator:
             raw_flags=raw_flags,
             model=model,
             change_reason=change_reason,
+            force_overwrite=force_overwrite,
         )
 
     def run_chapter(
@@ -933,9 +1429,7 @@ class PipelineOrchestrator:
         static_prefix = self._build_static_prefix(
             project_id, preset, stage="stage3", before_chapter=chapter.chapter_number
         )
-        dynamic_context = self._build_dynamic_context(
-            project_id, chapter.chapter_number, chapter.raw_text
-        )
+        chronology_xml = self._build_recent_chronology_xml(project_id, chapter.chapter_number)
 
         directive_lines = [directive.strip()]
         if term_old or term_new:
@@ -945,38 +1439,70 @@ class PipelineOrchestrator:
                 "без переписування решти тексту)."
             )
         reedit_xml = _wrap_xml_section("reedit_directive", "\n".join(directive_lines))
-        user_content = "\n\n".join(
-            [
-                dynamic_context,
-                reedit_xml,
-                _wrap_xml_section("source_text", chapter.raw_text),
-                _wrap_xml_section("draft_text", base_text),
-            ]
-        )
-        messages = [
-            {"role": "system", "content": static_prefix},
-            {"role": "user", "content": user_content},
-        ]
+        existing_footnotes = _load_existing_footnotes(chapter.footnotes_json)
+        existing_footnotes_xml = _format_footnotes_prompt_xml(existing_footnotes)
 
-        parsed = self._complete_and_parse(
-            project_id=project_id,
-            chapter_id=chapter_id,
-            stage="stage3",
-            model=model,
-            messages=messages,
-            parser_fn=parse_stage3_xml,
+        chunk_pairs = _pair_chunks_for_stage3(
+            chapter.raw_text,
+            base_text,
+            max_chars=self._chunk_max_chars,
+            overlap_paragraphs=self._chunk_overlap_paragraphs,
         )
+        edited_parts: list[str] = []
+        all_footnotes: list[FootnoteItem] = []
+        summary_parts: list[str] = []
+        raw_flags: list[FlagItem] = []
+        output_para_offset = 0
+
+        for raw_chunk, draft_chunk in chunk_pairs:
+            extra_sections = [reedit_xml]
+            if existing_footnotes_xml:
+                extra_sections.append(existing_footnotes_xml)
+            messages = self._build_chunk_messages(
+                project_id=project_id,
+                static_prefix=static_prefix,
+                chronology_xml=chronology_xml,
+                raw_chunk=raw_chunk,
+                draft_chunk=draft_chunk,
+                extra_sections=extra_sections,
+            )
+            estimate_text = (
+                draft_chunk.text if len(draft_chunk.text) >= len(raw_chunk.text) else raw_chunk.text
+            )
+            parsed = self._complete_and_parse(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage3",
+                model=model,
+                messages=messages,
+                parser_fn=parse_stage3_xml,
+                source_token_estimate=_estimate_source_tokens(estimate_text),
+            )
+            self._validate_anchors_or_record(
+                project_id, chapter_id, draft_chunk.text, parsed.edited_text
+            )
+            edited_parts.append(parsed.edited_text)
+            all_footnotes.extend(parsed.footnotes)
+            if parsed.summary_update:
+                summary_parts.append(parsed.summary_update)
+            raw_flags.extend(_offset_flags(parsed.flags, output_para_offset))
+            output_para_offset += len(_split_paragraphs(parsed.edited_text))
+
+        merged_edited = "\n\n".join(part for part in edited_parts if part)
+        merged_summary = _merge_stage3_summaries(summary_parts)
+        resolved_footnotes = all_footnotes if all_footnotes else existing_footnotes
 
         return self._persist_stage3_result(
             chapter_id=chapter_id,
             project_id=project_id,
             raw_text=chapter.raw_text,
-            edited_text=parsed.edited_text,
-            footnotes=parsed.footnotes,
-            summary_update=parsed.summary_update,
-            raw_flags=parsed.flags,
+            edited_text=merged_edited,
+            footnotes=resolved_footnotes,
+            summary_update=merged_summary,
+            raw_flags=raw_flags,
             model=model,
             change_reason=RevisionReason.TARGETED_REEDIT,
+            force_overwrite=force_overwrite,
         )
 
     def save_manual_edit(
@@ -1056,6 +1582,7 @@ class PipelineOrchestrator:
                 chapter.final_text = target.text_content
                 chapter.footnotes_json = target.footnotes_json
                 chapter.status = ChapterStatus.EDITED
+            chapter.is_manually_edited = True
             chapter.updated_at = utc_now()
             session.add(chapter)
 
@@ -1085,6 +1612,7 @@ class PipelineOrchestrator:
         messages: list[dict[str, Any]],
         parser_fn: Callable[[str], _ParsedT],
         response_format: dict[str, Any] | None = None,
+        source_token_estimate: int | None = None,
     ) -> _ParsedT:
         response = self._gateway.complete(
             project_id=project_id,
@@ -1093,6 +1621,7 @@ class PipelineOrchestrator:
             model=model,
             messages=messages,
             response_format=response_format,
+            source_token_estimate=source_token_estimate,
         )
         try:
             return parser_fn(response.content)
@@ -1110,9 +1639,11 @@ class PipelineOrchestrator:
         chronology_xml: str,
         raw_chunk: TextChunk,
         draft_chunk: TextChunk | None = None,
+        extra_sections: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
-        glossary_xml = self._build_glossary_xml(project_id, raw_chunk.text)
-        sections = [glossary_xml, chronology_xml]
+        glossary_source = raw_chunk.text or (draft_chunk.text if draft_chunk is not None else "")
+        glossary_xml = self._build_glossary_xml(project_id, glossary_source)
+        sections = [glossary_xml, chronology_xml, *extra_sections]
         context_source = draft_chunk if draft_chunk is not None else raw_chunk
         if context_source.overlap_context:
             sections.append(
@@ -1132,11 +1663,14 @@ class PipelineOrchestrator:
         chapter_id: int,
         summary: str,
         aligned_flags: list[FlagItem],
+        *,
+        force_overwrite: bool = False,
     ) -> None:
         with get_session(self._engine) as session:
             db_chapter = session.get(Chapter, chapter_id)
             if db_chapter is None:
                 raise PipelineError(f"Главу id={chapter_id} не знайдено.")
+            self._ensure_can_overwrite(db_chapter, force_overwrite=force_overwrite)
             db_chapter.chapter_summary = summary
             db_chapter.status = ChapterStatus.EXTRACTED
             db_chapter.updated_at = utc_now()
@@ -1153,6 +1687,7 @@ class PipelineOrchestrator:
         raw_flags: list[FlagItem],
         model: str,
         change_reason: RevisionReason,
+        force_overwrite: bool = False,
     ) -> Stage2Output:
         self._validate_anchors_or_record(project_id, chapter_id, raw_text, translation)
         aligned_flags = align_flags_to_paragraphs(translation, raw_flags)
@@ -1162,6 +1697,7 @@ class PipelineOrchestrator:
             db_chapter = session.get(Chapter, chapter_id)
             if db_chapter is None:
                 raise PipelineError(f"Главу id={chapter_id} не знайдено.")
+            self._ensure_can_overwrite(db_chapter, force_overwrite=force_overwrite)
             db_chapter.draft_text = translation
             db_chapter.status = ChapterStatus.TRANSLATED
             db_chapter.updated_at = utc_now()
@@ -1195,6 +1731,7 @@ class PipelineOrchestrator:
         raw_flags: list[FlagItem],
         model: str,
         change_reason: RevisionReason,
+        force_overwrite: bool = False,
     ) -> Stage3Output:
         self._validate_anchors_or_record(project_id, chapter_id, raw_text, edited_text)
         aligned_flags = align_flags_to_paragraphs(edited_text, raw_flags)
@@ -1205,6 +1742,7 @@ class PipelineOrchestrator:
             db_chapter = session.get(Chapter, chapter_id)
             if db_chapter is None:
                 raise PipelineError(f"Главу id={chapter_id} не знайдено.")
+            self._ensure_can_overwrite(db_chapter, force_overwrite=force_overwrite)
             db_chapter.final_text = edited_text
             db_chapter.footnotes_json = footnotes_json
             if summary_update:
@@ -1304,7 +1842,12 @@ class PipelineOrchestrator:
     def _build_glossary_xml(self, project_id: int, text: str) -> str:
         terms = self._glossary_service.filter_for_text(project_id, text)
         block = self._glossary_service.format_glossary_prompt_block(terms)
-        return _wrap_xml_section("glossary", block, empty_placeholder="(порожній)")
+        return _wrap_xml_section(
+            "glossary",
+            block,
+            empty_placeholder="(порожній)",
+            allow_prewrapped=True,
+        )
 
     def _build_recent_chronology_xml(self, project_id: int, before_chapter: int) -> str:
         recent = self._chronology_service.get_recent_chapter_summaries(
@@ -1312,7 +1855,10 @@ class PipelineOrchestrator:
         )
         block = self._chronology_service.format_recent_chronology_block(recent)
         return _wrap_xml_section(
-            "recent_chronology", block, empty_placeholder="(попередніх глав немає)"
+            "recent_chronology",
+            block,
+            empty_placeholder="(попередніх глав немає)",
+            allow_prewrapped=True,
         )
 
     def _build_dynamic_context(self, project_id: int, chapter_number: int, text: str) -> str:

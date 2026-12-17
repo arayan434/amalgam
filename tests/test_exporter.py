@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import zipfile
 from pathlib import Path
 from xml.etree.ElementTree import Element
 
@@ -285,7 +286,10 @@ def test_cwe22_path_traversal_rejection(tmp_data_dir: Path) -> None:
         engine.dispose()
 
 
-def test_export_errors_and_resilience(tmp_data_dir: Path) -> None:
+def test_export_errors_and_resilience(
+    tmp_data_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     settings = Settings(data_dir=tmp_data_dir)
     settings.ensure_directories()
     engine = create_db_engine(settings.db_path)
@@ -312,7 +316,7 @@ def test_export_errors_and_resilience(tmp_data_dir: Path) -> None:
                 project_id=empty_id,
                 chapter_number=1,
                 title="",
-                raw_text="Тільки сирий текст.",
+                raw_text="Тільки сирий текст. [[IMG:002]]",
                 footnotes_json="{invalid json",
                 content_hash="hash_raw",
             )
@@ -333,7 +337,152 @@ def test_export_errors_and_resilience(tmp_data_dir: Path) -> None:
                 )
             )
 
-        with pytest.raises(ExportError):
-            exporter.export_book(empty_id, fmt=ExportFormat.EPUB)
+        caplog.clear()
+        res_epub = exporter.export_book(empty_id, fmt=ExportFormat.EPUB)
+        assert res_epub.file_path.exists()
+        assert res_epub.image_count == 0
+        assert any("не знайдено на диску" in rec.message for rec in caplog.records)
+    finally:
+        engine.dispose()
+
+
+def test_missing_media_and_cover_resilience_preserves_placeholders(
+    tmp_data_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    exporter, settings, project_id, engine = _setup_exporter_fixture(tmp_data_dir)
+    try:
+        # Видаляємо обкладинку з диска та додаємо відсутній медіа-файл [[IMG:002]]
+        (settings.covers_dir / "cover.png").unlink()
+        with get_session(engine) as session:
+            ch1 = session.get(Chapter, 1)
+            assert ch1 is not None
+            ch1.final_text = f"{ch1.final_text}\n\n[[IMG:002]]"
+            session.add(ch1)
+            session.add(
+                MediaAsset(
+                    project_id=project_id,
+                    chapter_id=ch1.id,
+                    anchor_code="[[IMG:002]]",
+                    file_path=str(settings.media_dir / "missing_img2.png"),
+                    mime_type="image/png",
+                )
+            )
+
+        caplog.clear()
+        epub_res = exporter.export_book(project_id, fmt=ExportFormat.EPUB)
+        fb2_res = exporter.export_book(project_id, fmt=ExportFormat.FB2)
+        md_res = exporter.export_book(project_id, fmt=ExportFormat.MD)
+
+        assert epub_res.image_count == 1
+        assert fb2_res.image_count == 1
+        assert md_res.image_count == 1
+
+        fb2_text = fb2_res.file_path.read_text(encoding="utf-8")
+        assert "[Ілюстрація: [[IMG:002]]]" in fb2_text
+        DefusedET.fromstring(fb2_res.file_path.read_bytes())
+
+        md_text = md_res.file_path.read_text(encoding="utf-8")
+        assert "![Ілюстрація](hero.png)" in md_text
+        assert "[Ілюстрація: [[IMG:002]]]" in md_text
+
+        book = epub.read_epub(str(epub_res.file_path))
+        chap1_bytes = next(
+            item.get_content()
+            for item in book.get_items()
+            if item.get_name() == "chap_001.xhtml"
+        )
+        chap1_html = chap1_bytes.decode("utf-8") if isinstance(chap1_bytes, bytes) else chap1_bytes
+        assert "[Ілюстрація: [[IMG:002]]]" in chap1_html
+        assert any("cover.png" in rec.message for rec in caplog.records)
+        assert any("missing_img2.png" in rec.message for rec in caplog.records)
+    finally:
+        engine.dispose()
+
+
+def test_atomic_write_cleans_temp_files_on_failure(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter, settings, project_id, engine = _setup_exporter_fixture(tmp_data_dir)
+    exports_dir = settings.resolved_data_dir / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    target_path = exports_dir / "atomic_test.epub"
+    target_path.write_bytes(b"ORIGINAL_VALID_CONTENT")
+
+    def failing_write_epub(file_path: str, _book: object) -> None:
+        Path(file_path).write_bytes(b"PARTIAL_CORRUPT_DATA")
+        raise RuntimeError("Simulated disk error")
+
+    monkeypatch.setattr(epub, "write_epub", failing_write_epub)
+
+    try:
+        with pytest.raises(RuntimeError, match="Simulated disk error"):
+            exporter.export_book(
+                project_id,
+                fmt=ExportFormat.EPUB,
+                filename="atomic_test.epub",
+            )
+
+        assert target_path.read_bytes() == b"ORIGINAL_VALID_CONTENT"
+        leftover_temps = [p for p in exports_dir.iterdir() if p.name.endswith(".tmp")]
+        assert leftover_temps == []
+    finally:
+        engine.dispose()
+
+
+def test_full_xml_xhtml_fb2_escaping_and_control_char_sanitization(tmp_data_dir: Path) -> None:
+    settings = Settings(data_dir=tmp_data_dir)
+    settings.ensure_directories()
+    engine = create_db_engine(settings.db_path)
+    init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+
+    try:
+        with get_session(engine) as session:
+            project = Project(
+                title='Книга <script>xss</script> & "Test"\x00',
+                author='Автор <evil> & "One"\x07',
+                description='Анотація <img src=x onerror=alert(1)> & *курс*\x0b',
+            )
+            session.add(project)
+            session.flush()
+            assert project.id is not None
+            project_id = project.id
+
+            session.add(
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=1,
+                    title='Глава <1> & "Початок"\x00',
+                    final_text=(
+                        '[Вікно <tag> & "quote"]\n\n'
+                        'Текст *<bold>&"q"* та <script>alert(1)</script> [1].\x07'
+                    ),
+                    footnotes_json=json.dumps(
+                        [{"marker": "[1&<2>]", "text": 'Примітка <script>x</script> & "y"'}],
+                        ensure_ascii=False,
+                    ),
+                    content_hash="xss_hash",
+                )
+            )
+
+        exporter = BookExporter(engine=engine, settings=settings)
+        epub_res = exporter.export_book(project_id, fmt=ExportFormat.EPUB, filename="xss.epub")
+        fb2_res = exporter.export_book(project_id, fmt=ExportFormat.FB2, filename="xss.fb2")
+
+        fb2_bytes = fb2_res.file_path.read_bytes()
+        fb2_text = fb2_bytes.decode("utf-8")
+        DefusedET.fromstring(fb2_bytes)
+        assert "<script>" not in fb2_text
+        assert "<evil>" not in fb2_text
+        assert "&lt;script&gt;xss&lt;/script&gt;" in fb2_text
+
+        with zipfile.ZipFile(epub_res.file_path) as zf:
+            for name in zf.namelist():
+                if name.endswith((".opf", ".ncx", ".xhtml")):
+                    content = zf.read(name).decode("utf-8")
+                    assert "<script>" not in content
+                    assert "<evil>" not in content
+                    assert "onerror=" not in content or "&lt;img" in content
     finally:
         engine.dispose()

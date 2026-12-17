@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import io
+import zipfile
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 from ebooklib import epub
-from sqlmodel import select
+from sqlmodel import Session as SqlSession
+from sqlmodel import col, select
 
 from app.core.config import Settings
 from app.core.exceptions import (
@@ -18,7 +22,13 @@ from app.core.exceptions import (
 )
 from app.db.models import Chapter, MediaAsset, Project
 from app.db.session import create_db_engine, get_session, init_db
-from app.services.ingestor import SmartIngestor
+from app.services.ingestor import (
+    ExtractedMedia,
+    IngestPreview,
+    ParsedChapter,
+    SmartIngestor,
+    compute_content_hash,
+)
 
 TINY_PNG_BYTES: bytes = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -222,5 +232,286 @@ def test_epub_parsing_and_media_extraction(tmp_data_dir: Path) -> None:
             assert len(chapters) == 2
             assert len(assets) == 1
             assert Path(assets[0].file_path).resolve().is_relative_to(settings.media_dir.resolve())
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_epub_zip_bomb_and_cumulative_size_rejected(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    max_bytes = 32 * 1024
+    ingestor, _settings, _project_id, engine = _setup_ingestor(tmp_data_dir, max_bytes=max_bytes)
+    try:
+        # 1) Один запис: стиснутий розмір ~1 КБ, розпакований 200 КБ (> max_bytes)
+        single_bomb = tmp_data_dir / "single_bomb.epub"
+        with zipfile.ZipFile(single_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("bomb.xhtml", "A" * (200 * 1024))
+        assert single_bomb.stat().st_size < max_bytes
+        with pytest.raises(FileSizeLimitError):
+            ingestor.parse(single_bomb)
+
+        # 2) Сумарний ліміт: кожен запис <= max_bytes (25 КБ),
+        # але 3 записи = 75 КБ (> max_bytes * 2)
+        cumulative_bomb = tmp_data_dir / "cumulative_bomb.epub"
+        with zipfile.ZipFile(cumulative_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx in range(3):
+                zf.writestr(f"part_{idx}.txt", "B" * (25 * 1024))
+        assert cumulative_bomb.stat().st_size < max_bytes
+        with pytest.raises(FileSizeLimitError):
+            ingestor.parse(cumulative_bomb)
+
+        # 3) Підроблений заголовок info.file_size = 10 при потоці > max_bytes (читання чанками)
+        spoofed_bomb = tmp_data_dir / "spoofed_header.epub"
+        with zipfile.ZipFile(spoofed_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("chap.xhtml", "C" * (120 * 1024))
+
+        class _FakeSpoofedStream(io.BytesIO):
+            def __init__(self, payload: bytes) -> None:
+                super().__init__(payload)
+                self.total_read = 0
+
+            def read(self, size: int | None = -1) -> bytes:
+                data = super().read(size)
+                self.total_read += len(data)
+                return data
+
+        fake_stream = _FakeSpoofedStream(b"D" * (120 * 1024))
+        real_zip_cls = zipfile.ZipFile
+
+        class _SpoofedZipFile:
+            def __init__(self, file: Path | str, mode: Literal["r"] = "r") -> None:
+                self._inner: zipfile.ZipFile = real_zip_cls(file, mode)
+
+            def __enter__(self) -> _SpoofedZipFile:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+            def infolist(self) -> list[zipfile.ZipInfo]:
+                infos = self._inner.infolist()
+                for item in infos:
+                    item.file_size = 10
+                return infos
+
+            def open(
+                self,
+                name: str | zipfile.ZipInfo,
+                mode: str = "r",
+                pwd: bytes | None = None,
+            ) -> Any:
+                return fake_stream
+
+        monkeypatch.setattr(zipfile, "ZipFile", _SpoofedZipFile)
+        with pytest.raises(FileSizeLimitError):
+            ingestor.parse(spoofed_bomb)
+        assert fake_stream.total_read <= max_bytes + 1
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        "../../evil.txt",
+        "/etc/passwd",
+        r"C:\evil\payload.xml",
+    ],
+)
+def test_epub_zip_slip_traversal_rejected(tmp_data_dir: Path, bad_entry: str) -> None:
+    ingestor, _settings, _project_id, engine = _setup_ingestor(tmp_data_dir)
+    try:
+        evil_epub = tmp_data_dir / "traversal.epub"
+        with zipfile.ZipFile(evil_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr(bad_entry, "pwned")
+
+        with pytest.raises(IngestionError):
+            ingestor.parse(evil_epub)
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_malformed_and_xxe_xml_in_fb2_and_epub_rejected(tmp_data_dir: Path) -> None:
+    ingestor, _settings, _project_id, engine = _setup_ingestor(tmp_data_dir)
+    try:
+        # 1) Пошкоджений XML у FB2
+        malformed_fb2 = tmp_data_dir / "broken.fb2"
+        malformed_fb2.write_text("<FictionBook><body><section><p>unclosed", encoding="utf-8")
+        with pytest.raises(IngestionError):
+            ingestor.parse(malformed_fb2)
+
+        # 2) XXE у EPUB XHTML (пишемо напряму у ZIP, щоб ebooklib не зрізав DOCTYPE)
+        xxe_epub = tmp_data_dir / "xxe.epub"
+        with zipfile.ZipFile(xxe_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr(
+                "EPUB/chap_01.xhtml",
+                '<?xml version="1.0"?>'
+                '<!DOCTYPE html [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+                "<html><body><p>&xxe;</p></body></html>",
+            )
+        with pytest.raises(IngestionError):
+            ingestor.parse(xxe_epub)
+
+        # 3) XXE / пошкоджений XML у META-INF/container.xml всередині EPUB
+        malformed_epub = tmp_data_dir / "broken_container.epub"
+        with zipfile.ZipFile(malformed_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("META-INF/container.xml", "<container><broken></container>")
+        with pytest.raises(IngestionError):
+            ingestor.parse(malformed_epub)
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_media_svg_blocked_and_rollback_cleans_up_files_on_db_failure(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ingestor, settings, project_id, engine = _setup_ingestor(tmp_data_dir)
+    try:
+        # 1) SVG у FB2 блокується і не потрапляє у медіа
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        svg_b64 = base64.b64encode(svg_bytes).decode("ascii")
+        fb2_svg = tmp_data_dir / "with_svg.fb2"
+        fb2_svg.write_text(
+            f"""<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"
+             xmlns:l="http://www.w3.org/1999/xlink">
+  <body><section><p>Текст глави.</p><image l:href="#evil.svg"/></section></body>
+  <binary id="evil.svg" content-type="image/svg+xml">{svg_b64}</binary>
+</FictionBook>""",
+            encoding="utf-8",
+        )
+        svg_preview = ingestor.parse(fb2_svg)
+        assert svg_preview.media_items == []
+
+        # 2) Прямий commit_preview із SVG відхиляється з IngestionError і без орфан-файлів
+        project_media_dir = settings.media_dir / f"project_{project_id}"
+        bad_preview = IngestPreview(
+            source_name="manual.fb2",
+            title="Test",
+            chapters=[
+                ParsedChapter(
+                    chapter_number=1,
+                    title="Глава 1",
+                    raw_text="Текст [[IMG:001]]",
+                    content_hash=compute_content_hash("Текст [[IMG:001]]"),
+                    media_anchors=("[[IMG:001]]",),
+                )
+            ],
+            media_items=[
+                ExtractedMedia(
+                    anchor_code="[[IMG:001]]",
+                    data=TINY_PNG_BYTES,
+                    mime_type="image/png",
+                    suggested_ext=".png",
+                ),
+                ExtractedMedia(
+                    anchor_code="[[IMG:002]]",
+                    data=b"<svg></svg>",
+                    mime_type="image/svg+xml",
+                    suggested_ext=".svg",
+                ),
+            ],
+        )
+        with pytest.raises(IngestionError):
+            ingestor.commit_preview(project_id, bad_preview)
+
+        assert not list(project_media_dir.glob("*")) if project_media_dir.exists() else True
+        with get_session(engine) as session:  # type: ignore[arg-type]
+            assert session.exec(select(Chapter)).all() == []
+            assert session.exec(select(MediaAsset)).all() == []
+
+        # 3) Відкат при збої commit у БД: уже записаний на диск PNG видаляється
+        valid_preview = IngestPreview(
+            source_name="manual.fb2",
+            title="Test",
+            chapters=[
+                ParsedChapter(
+                    chapter_number=1,
+                    title="Глава 1",
+                    raw_text="Унікальний текст [[IMG:001]]",
+                    content_hash=compute_content_hash("Унікальний текст [[IMG:001]]"),
+                    media_anchors=("[[IMG:001]]",),
+                )
+            ],
+            media_items=[
+                ExtractedMedia(
+                    anchor_code="[[IMG:001]]",
+                    data=TINY_PNG_BYTES,
+                    mime_type="image/png",
+                    suggested_ext=".png",
+                )
+            ],
+        )
+
+        def _failing_commit(self: Any) -> None:
+            raise RuntimeError("Simulated DB commit failure")
+
+        monkeypatch.setattr(SqlSession, "commit", _failing_commit)
+        with pytest.raises(RuntimeError, match="Simulated DB commit failure"):
+            ingestor.commit_preview(project_id, valid_preview)
+
+        assert not list(project_media_dir.glob("*")) if project_media_dir.exists() else True
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_empty_inputs_and_deterministic_chapter_dedup(tmp_data_dir: Path) -> None:
+    ingestor, _settings, project_id, engine = _setup_ingestor(tmp_data_dir)
+    try:
+        empty_file = tmp_data_dir / "empty.txt"
+        empty_file.write_text("", encoding="utf-8")
+        with pytest.raises(IngestionError):
+            ingestor.parse(empty_file)
+
+        whitespace_file = tmp_data_dir / "spaces.txt"
+        whitespace_file.write_text("   \n\t\n  ", encoding="utf-8")
+        with pytest.raises(IngestionError):
+            ingestor.parse(whitespace_file)
+
+        # Детермінована нумерація і дедуплікація дубліката всередині одного прев'ю
+        dup_text = "Глава A\nОднаковий текст."
+        out_of_order_preview = IngestPreview(
+            source_name="manual.txt",
+            title="Order Test",
+            chapters=[
+                ParsedChapter(
+                    chapter_number=2,
+                    title="Друга",
+                    raw_text="Другий текст.",
+                    content_hash=compute_content_hash("Другий текст."),
+                ),
+                ParsedChapter(
+                    chapter_number=1,
+                    title="Перша",
+                    raw_text=dup_text,
+                    content_hash=compute_content_hash(dup_text),
+                ),
+                ParsedChapter(
+                    chapter_number=3,
+                    title="Дублікат першої",
+                    raw_text=dup_text,
+                    content_hash=compute_content_hash(dup_text),
+                ),
+            ],
+        )
+        result = ingestor.commit_preview(project_id, out_of_order_preview)
+        assert result.imported_chapters == 2
+        assert result.skipped_duplicates == 1
+
+        with get_session(engine) as session:  # type: ignore[arg-type]
+            chapters = session.exec(
+                select(Chapter)
+                .where(Chapter.project_id == project_id)
+                .order_by(col(Chapter.chapter_number))
+            ).all()
+            expected = [(1, "Перша"), (2, "Друга")]
+            assert [(c.chapter_number, c.title) for c in chapters] == expected
     finally:
         engine.dispose()  # type: ignore[attr-defined]

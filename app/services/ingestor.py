@@ -5,12 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
-import mimetypes
 import posixpath
 import re
+import zipfile
+import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from xml.etree.ElementTree import Element
 
@@ -21,7 +22,12 @@ from ebooklib import ITEM_DOCUMENT, ITEM_IMAGE, epub
 from sqlalchemy import Engine
 from sqlmodel import col, select
 
-from app.core.config import Settings, get_settings, safe_resolve_path
+from app.core.config import (
+    MAX_UPLOAD_SIZE_BYTES,
+    Settings,
+    get_settings,
+    safe_resolve_path,
+)
 from app.core.exceptions import (
     EncodingError,
     FileSizeLimitError,
@@ -52,8 +58,17 @@ MIME_TO_EXT: dict[str, str] = {
     "image/png": ".png",
     "image/webp": ".webp",
     "image/gif": ".gif",
-    "image/svg+xml": ".svg",
 }
+EXT_TO_CANONICAL_MIME: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_ZIP_READ_CHUNK_SIZE: int = 64 * 1024
+_EPUB_STRICT_XML_SUFFIXES: frozenset[str] = frozenset({".xml", ".opf", ".ncx"})
+_EPUB_XHTML_SUFFIXES: frozenset[str] = frozenset({".xhtml", ".html", ".htm"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,16 +231,44 @@ def _strip_ns(tag: str) -> str:
     return tag
 
 
+def _looks_like_svg(data: bytes) -> bool:
+    """Визначає SVG-вміст за префіксом, щоб заблокувати SVG-скрипти під виглядом растру."""
+    head = data.lstrip()[:512].lower()
+    return b"<svg" in head or b"<!doctype svg" in head
+
+
+def _resolve_safe_media_type(mime_type: str, fallback_name: str = "") -> tuple[str, str] | None:
+    """Перевіряє та нормалізує MIME-тип і розширення до безпечних растрових зображень."""
+    mime_clean = mime_type.split(";", 1)[0].strip().lower()
+    raw_suffix = Path(fallback_name).suffix.lower() if fallback_name else ""
+    norm_suffix = ".jpg" if raw_suffix == ".jpe" else raw_suffix
+
+    if mime_clean == "image/svg+xml" or norm_suffix == ".svg":
+        return None
+
+    if mime_clean in MIME_TO_EXT:
+        if norm_suffix and norm_suffix not in EXT_TO_CANONICAL_MIME:
+            return None
+        ext = MIME_TO_EXT[mime_clean]
+        return EXT_TO_CANONICAL_MIME[ext], ext
+
+    if (
+        mime_clean in {"", "application/octet-stream", "image/*"}
+        and norm_suffix in EXT_TO_CANONICAL_MIME
+    ):
+        ext = ".jpg" if norm_suffix == ".jpeg" else norm_suffix
+        return EXT_TO_CANONICAL_MIME[ext], ext
+
+    return None
+
+
 def _guess_extension(mime_type: str, fallback_name: str = "") -> str:
-    ext = MIME_TO_EXT.get(mime_type.lower().strip())
-    if ext:
-        return ext
-    if fallback_name:
-        suffix = Path(fallback_name).suffix.lower()
-        if suffix and len(suffix) <= 5:
-            return suffix
-    guessed = mimetypes.guess_extension(mime_type) or ".bin"
-    return ".jpg" if guessed == ".jpe" else guessed
+    resolved = _resolve_safe_media_type(mime_type, fallback_name=fallback_name)
+    if resolved is None:
+        raise IngestionError(
+            f"Недозволений формат медіа-файлу: mime='{mime_type}', name='{fallback_name}'."
+        )
+    return resolved[1]
 
 
 def _extract_fb2_inline_text(elem: Element) -> str:
@@ -256,7 +299,9 @@ def _parse_fb2_bytes(
     """Безпечно парсить .fb2 через defusedxml, витягуючи метадані, глави та ілюстрації."""
     try:
         root = DefusedET.fromstring(raw_bytes)
-    except Exception:
+    except DefusedXmlException as exc:
+        raise IngestionError(f"Виявлено небезпечний XML у FB2: {exc}") from exc
+    except DefusedET.ParseError:
         decoded = decode_bytes_to_utf8(raw_bytes)
         decoded = re.sub(
             r'encoding=["\'][^"\']+["\']',
@@ -267,7 +312,7 @@ def _parse_fb2_bytes(
         )
         try:
             root = DefusedET.fromstring(decoded.encode("utf-8"))
-        except Exception as exc:
+        except (DefusedXmlException, DefusedET.ParseError) as exc:
             raise IngestionError(f"Не вдалося розпарсити FB2 XML: {exc}") from exc
 
     title, author, description = _extract_fb2_metadata(root, fallback_title=Path(source_name).stem)
@@ -342,7 +387,16 @@ def _extract_fb2_binaries(root: Element) -> dict[str, tuple[bytes, str]]:
         except (ValueError, TypeError):
             logger.warning("Пропущено пошкоджений base64-блок FB2 id='%s'", bin_id)
             continue
-        binaries[bin_id] = (decoded, mime_type)
+        resolved = _resolve_safe_media_type(mime_type, fallback_name=bin_id)
+        if resolved is None or _looks_like_svg(decoded):
+            logger.warning(
+                "Пропущено недозволений медіа-об'єкт FB2 id='%s' (%s)",
+                bin_id,
+                mime_type,
+            )
+            continue
+        canonical_mime, _ext = resolved
+        binaries[bin_id] = (decoded, canonical_mime)
     return binaries
 
 
@@ -358,14 +412,21 @@ def _register_media_anchor(
     if existing is not None:
         return existing
 
+    resolved = _resolve_safe_media_type(mime_type, fallback_name=media_key)
+    if resolved is None or _looks_like_svg(data):
+        raise IngestionError(
+            f"Недозволений формат або вміст зображення '{media_key}' ({mime_type})."
+        )
+    canonical_mime, safe_ext = resolved
+
     anchor = f"[[IMG:{len(media_items) + 1:03d}]]"
     anchor_by_key[media_key] = anchor
     media_items.append(
         ExtractedMedia(
             anchor_code=anchor,
             data=data,
-            mime_type=mime_type,
-            suggested_ext=_guess_extension(mime_type, fallback_name=media_key),
+            mime_type=canonical_mime,
+            suggested_ext=safe_ext,
         )
     )
     return anchor
@@ -457,12 +518,119 @@ def _get_xlink_href(elem: Element) -> str:
     return ""
 
 
+def _validate_zip_entry_name(entry_name: str) -> None:
+    """Відхиляє path traversal та абсолютні шляхи всередині ZIP/EPUB архіву."""
+    if not entry_name or "\x00" in entry_name:
+        raise IngestionError("Виявлено порожній або некоректний шлях у архіві EPUB.")
+    if entry_name.startswith(("/", "\\")):
+        raise IngestionError(f"Виявлено абсолютний шлях у архіві EPUB: '{entry_name}'")
+    if PureWindowsPath(entry_name).drive or re.match(r"^[A-Za-z]:", entry_name):
+        raise IngestionError(f"Виявлено шлях із буквою диска в архіві EPUB: '{entry_name}'")
+    parts = re.split(r"[/\\]", entry_name)
+    if ".." in parts:
+        raise IngestionError(f"Виявлено path traversal у архіві EPUB: '{entry_name}'")
+
+
+def _validate_epub_xml_entry(entry_name: str, raw_bytes: bytes) -> None:
+    """Перевіряє XML/XHTML записи EPUB через defusedxml до запуску ebooklib."""
+    suffix = PurePosixPath(entry_name.replace("\\", "/")).suffix.lower()
+    if suffix not in (_EPUB_STRICT_XML_SUFFIXES | _EPUB_XHTML_SUFFIXES | {".svg"}):
+        return
+    try:
+        DefusedET.fromstring(raw_bytes)
+    except DefusedXmlException as exc:
+        raise IngestionError(
+            f"Виявлено небезпечний XML у EPUB ('{entry_name}'): {exc}"
+        ) from exc
+    except DefusedET.ParseError as exc:
+        if suffix in _EPUB_STRICT_XML_SUFFIXES:
+            raise IngestionError(
+                f"Пошкоджений XML у EPUB ('{entry_name}'): {exc}"
+            ) from exc
+        logger.debug(
+            "EPUB XHTML '%s' містить HTML-сутності; буде використано html.parser.",
+            entry_name,
+        )
+
+
+def _validate_epub_archive(file_path: Path, *, max_bytes: int) -> None:
+    """Захищає від ZIP-бомб, path traversal та XXE перед читанням EPUB через ebooklib."""
+    per_entry_limit = max(1, max_bytes)
+    total_limit = per_entry_limit * 2
+    total_bytes = 0
+
+    try:
+        with zipfile.ZipFile(file_path, "r") as zip_ref:
+            infos = zip_ref.infolist()
+            if not infos:
+                raise IngestionError(f"Архів EPUB '{file_path.name}' порожній.")
+
+            for info in infos:
+                _validate_zip_entry_name(info.filename)
+                if info.is_dir():
+                    continue
+
+                if info.file_size > per_entry_limit:
+                    raise FileSizeLimitError(
+                        f"Запис '{info.filename}' в EPUB ({info.file_size} байт) "
+                        f"перевищує ліміт {per_entry_limit} байт."
+                    )
+                if total_bytes + info.file_size > total_limit:
+                    raise FileSizeLimitError(
+                        f"Сумарний розмір розпакованого EPUB перевищує ліміт {total_limit} байт."
+                    )
+
+                suffix = PurePosixPath(info.filename.replace("\\", "/")).suffix.lower()
+                xml_suffixes = _EPUB_STRICT_XML_SUFFIXES | _EPUB_XHTML_SUFFIXES | {".svg"}
+                is_xml_entry = suffix in xml_suffixes
+                xml_chunks: list[bytes] = []
+                entry_bytes = 0
+
+                with zip_ref.open(info, "r") as member_stream:
+                    while True:
+                        remaining_entry = per_entry_limit - entry_bytes
+                        remaining_total = total_limit - total_bytes
+                        allowed_now = min(
+                            _ZIP_READ_CHUNK_SIZE,
+                            remaining_entry + 1,
+                            remaining_total + 1,
+                        )
+                        chunk = member_stream.read(allowed_now)
+                        if not chunk:
+                            break
+                        chunk_len = len(chunk)
+                        entry_bytes += chunk_len
+                        total_bytes += chunk_len
+                        if entry_bytes > per_entry_limit:
+                            raise FileSizeLimitError(
+                                f"Розпакований запис '{info.filename}' в EPUB перевищує "
+                                f"ліміт {per_entry_limit} байт."
+                            )
+                        if total_bytes > total_limit:
+                            raise FileSizeLimitError(
+                                f"Сумарний розпакований розмір EPUB перевищує "
+                                f"ліміт {total_limit} байт."
+                            )
+                        if is_xml_entry:
+                            xml_chunks.append(chunk)
+
+                if is_xml_entry and xml_chunks:
+                    _validate_epub_xml_entry(info.filename, b"".join(xml_chunks))
+    except (FileSizeLimitError, IngestionError):
+        raise
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError, ValueError) as exc:
+        raise IngestionError(f"Не вдалося відкрити EPUB '{file_path.name}': {exc}") from exc
+
+
 def _parse_epub_file(
     file_path: Path,
     *,
     custom_pattern: str | None = None,
+    max_bytes: int = MAX_UPLOAD_SIZE_BYTES,
 ) -> IngestPreview:
-    """Парсить .epub через ebooklib із безпечним витягом тексту та ілюстрацій."""
+    """Парсить .epub через ebooklib із безпечною перевіркою архіву, тексту та ілюстрацій."""
+    _validate_epub_archive(file_path, max_bytes=max_bytes)
+
     try:
         book = epub.read_epub(str(file_path))
     except Exception as exc:
@@ -479,11 +647,20 @@ def _parse_epub_file(
     images_by_path: dict[str, tuple[bytes, str]] = {}
     for item in book.get_items_of_type(ITEM_IMAGE):
         norm_name = posixpath.normpath(item.get_name()).lstrip("/")
-        mime = item.media_type or "image/jpeg"
+        mime = item.media_type or ""
         raw_content = item.get_content()
         img_bytes = raw_content if isinstance(raw_content, bytes) else raw_content.encode("utf-8")
-        images_by_path[norm_name] = (img_bytes, mime)
-        images_by_path[Path(norm_name).name] = (img_bytes, mime)
+        resolved = _resolve_safe_media_type(mime, fallback_name=norm_name)
+        if resolved is None or _looks_like_svg(img_bytes):
+            logger.warning(
+                "Пропущено недозволене зображення в EPUB '%s' (%s)",
+                norm_name,
+                mime,
+            )
+            continue
+        canonical_mime, _ext = resolved
+        images_by_path[norm_name] = (img_bytes, canonical_mime)
+        images_by_path[Path(norm_name).name] = (img_bytes, canonical_mime)
 
     media_items: list[ExtractedMedia] = []
     anchor_by_key: dict[str, str] = {}
@@ -631,6 +808,8 @@ class SmartIngestor(BaseParser):
         custom_pattern: str | None = None,
     ) -> IngestPreview:
         """Валідує файл (формат, ліміт 50 МБ) та повертає прев'ю глав і медіа."""
+        if isinstance(source, str) and not source.strip():
+            raise IngestionError("Шлях до файлу не може бути порожнім.")
         file_path = Path(source)
         if not file_path.exists() or not file_path.is_file():
             raise IngestionError(f"Файл не знайдено: {file_path}")
@@ -643,6 +822,8 @@ class SmartIngestor(BaseParser):
             )
 
         file_size = file_path.stat().st_size
+        if file_size == 0:
+            raise IngestionError(f"Файл '{file_path.name}' порожній.")
         if file_size > self._settings.max_upload_size_bytes:
             raise FileSizeLimitError(
                 f"Розмір файлу ({file_size} байт) перевищує ліміт "
@@ -650,28 +831,36 @@ class SmartIngestor(BaseParser):
             )
 
         if ext == ".epub":
-            return _parse_epub_file(file_path, custom_pattern=custom_pattern)
-
-        raw_bytes = file_path.read_bytes()
-        if ext == ".fb2":
-            return _parse_fb2_bytes(
+            preview = _parse_epub_file(
+                file_path,
+                custom_pattern=custom_pattern,
+                max_bytes=self._settings.max_upload_size_bytes,
+            )
+        elif ext == ".fb2":
+            raw_bytes = file_path.read_bytes()
+            preview = _parse_fb2_bytes(
                 raw_bytes,
                 source_name=file_path.name,
                 custom_pattern=custom_pattern,
             )
+        else:
+            raw_bytes = file_path.read_bytes()
+            decoded = decode_bytes_to_utf8(raw_bytes)
+            chapters = split_text_into_chapters(
+                decoded,
+                default_title=file_path.stem,
+                custom_pattern=custom_pattern,
+                is_markdown=(ext == ".md"),
+            )
+            preview = IngestPreview(
+                source_name=file_path.name,
+                title=file_path.stem,
+                chapters=chapters,
+            )
 
-        decoded = decode_bytes_to_utf8(raw_bytes)
-        chapters = split_text_into_chapters(
-            decoded,
-            default_title=file_path.stem,
-            custom_pattern=custom_pattern,
-            is_markdown=(ext == ".md"),
-        )
-        return IngestPreview(
-            source_name=file_path.name,
-            title=file_path.stem,
-            chapters=chapters,
-        )
+        if not preview.chapters:
+            raise IngestionError(f"У файлі '{file_path.name}' не знайдено жодної глави з текстом.")
+        return preview
 
     def commit_preview(
         self,
@@ -679,54 +868,73 @@ class SmartIngestor(BaseParser):
         preview: IngestPreview,
     ) -> IngestCommitResult:
         """Зберігає глави (з дедуплікацією за content_hash) та медіа-файли у БД."""
+        if project_id <= 0:
+            raise IngestionError(f"Некоректний ідентифікатор проєкту: {project_id}")
+
         self._settings.ensure_directories()
 
         imported = 0
         skipped = 0
         saved_media = 0
         anchor_to_chapter_id: dict[str, int] = {}
+        created_files: list[Path] = []
+        ordered_chapters = sorted(preview.chapters, key=lambda ch: ch.chapter_number)
 
-        with get_session(self._engine) as session:
-            existing_hashes = set(
-                session.exec(
-                    select(Chapter.content_hash).where(Chapter.project_id == project_id)
-                ).all()
-            )
-            max_num_result = session.exec(
-                select(Chapter.chapter_number)
-                .where(Chapter.project_id == project_id)
-                .order_by(col(Chapter.chapter_number).desc())
-            ).first()
-            next_number = (int(max_num_result) if max_num_result is not None else 0) + 1
-
-            for parsed in preview.chapters:
-                if parsed.content_hash in existing_hashes:
-                    skipped += 1
-                    continue
-
-                chapter = Chapter(
-                    project_id=project_id,
-                    chapter_number=next_number,
-                    title=parsed.title,
-                    status=ChapterStatus.NEW,
-                    raw_text=parsed.raw_text,
-                    content_hash=parsed.content_hash,
+        try:
+            with get_session(self._engine) as session:
+                existing_hashes = set(
+                    session.exec(
+                        select(Chapter.content_hash).where(Chapter.project_id == project_id)
+                    ).all()
                 )
-                session.add(chapter)
-                session.flush()
-                if chapter.id is not None:
-                    for anchor in parsed.media_anchors:
-                        anchor_to_chapter_id[anchor] = chapter.id
-                existing_hashes.add(parsed.content_hash)
-                next_number += 1
-                imported += 1
+                max_num_result = session.exec(
+                    select(Chapter.chapter_number)
+                    .where(Chapter.project_id == project_id)
+                    .order_by(col(Chapter.chapter_number).desc())
+                ).first()
+                next_number = (int(max_num_result) if max_num_result is not None else 0) + 1
 
-            saved_media = self._save_media_assets(
-                session=session,
-                project_id=project_id,
-                media_items=preview.media_items,
-                anchor_to_chapter_id=anchor_to_chapter_id,
-            )
+                for parsed in ordered_chapters:
+                    effective_hash = parsed.content_hash or compute_content_hash(parsed.raw_text)
+                    if effective_hash in existing_hashes:
+                        skipped += 1
+                        continue
+
+                    chapter = Chapter(
+                        project_id=project_id,
+                        chapter_number=next_number,
+                        title=parsed.title,
+                        status=ChapterStatus.NEW,
+                        raw_text=parsed.raw_text,
+                        content_hash=effective_hash,
+                    )
+                    session.add(chapter)
+                    session.flush()
+                    if chapter.id is not None:
+                        for anchor in parsed.media_anchors:
+                            anchor_to_chapter_id[anchor] = chapter.id
+                    existing_hashes.add(effective_hash)
+                    next_number += 1
+                    imported += 1
+
+                saved_media = self._save_media_assets(
+                    session=session,
+                    project_id=project_id,
+                    media_items=preview.media_items,
+                    anchor_to_chapter_id=anchor_to_chapter_id,
+                    created_files=created_files,
+                )
+        except Exception:
+            for orphan_path in reversed(created_files):
+                try:
+                    orphan_path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Не вдалося видалити медіа-файл '%s' під час відкату: %s",
+                        orphan_path,
+                        cleanup_exc,
+                    )
+            raise
 
         return IngestCommitResult(
             imported_chapters=imported,
@@ -741,6 +949,7 @@ class SmartIngestor(BaseParser):
         project_id: int,
         media_items: list[ExtractedMedia],
         anchor_to_chapter_id: dict[str, int],
+        created_files: list[Path] | None = None,
     ) -> int:
         """Записує зображення у data/media/ із захистом CWE-22 та реєструє в БД."""
         if not media_items:
@@ -752,9 +961,23 @@ class SmartIngestor(BaseParser):
 
         saved = 0
         for item in media_items:
+            resolved = _resolve_safe_media_type(
+                item.mime_type,
+                fallback_name=f"media{item.suggested_ext}",
+            )
+            if resolved is None or _looks_like_svg(item.data):
+                raise IngestionError(
+                    f"Недозволений формат медіа '{item.anchor_code}': "
+                    f"mime='{item.mime_type}', ext='{item.suggested_ext}'."
+                )
+            canonical_mime, safe_ext = resolved
             safe_code = re.sub(r"[^A-Za-z0-9_-]", "", item.anchor_code)
-            filename = f"{safe_code}{item.suggested_ext}"
+            if not safe_code:
+                raise IngestionError(f"Некоректний код медіа-якоря: '{item.anchor_code}'")
+            filename = f"{safe_code}{safe_ext}"
             target_path = safe_resolve_path(project_subdir, filename)
+            if created_files is not None and not target_path.exists():
+                created_files.append(target_path)
             target_path.write_bytes(item.data)
 
             session.add(
@@ -763,7 +986,7 @@ class SmartIngestor(BaseParser):
                     chapter_id=anchor_to_chapter_id.get(item.anchor_code),
                     anchor_code=item.anchor_code,
                     file_path=str(target_path),
-                    mime_type=item.mime_type,
+                    mime_type=canonical_mime,
                 )
             )
             saved += 1

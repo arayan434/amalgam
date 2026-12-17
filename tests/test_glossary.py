@@ -465,3 +465,201 @@ def test_preset_service_seeding_custom_and_static_prefix(seeded_engine: Engine) 
         assert "<arc_summaries>" in prefix
         assert "<glossary>" not in prefix
         assert "<recent_chronology>" not in prefix
+
+
+def test_stage_format_contracts_and_yaml_presets_match_strict_schemas(
+    seeded_engine: Engine,
+) -> None:
+    service = PresetService(engine=seeded_engine)
+
+    for code in ("kr_ua", "jp_ua", "en_ua"):
+        preset = service.get_preset_by_code(code)
+        p1 = service.build_static_system_prefix(preset, stage="stage1")
+        p2 = service.build_static_system_prefix(preset, stage="stage2")
+        p3 = service.build_static_system_prefix(preset, stage="stage3")
+
+        # Stage 1 має збігатися з LLMStage1Output/FlagItem (без severity/description/info)
+        assert '"paragraph_index"' in p1
+        assert '"quote"' in p1
+        assert '"level": "warning|critical"' in p1
+        assert '"explanation"' in p1
+        assert "severity" not in p1
+        assert "description" not in p1
+        assert '"info|' not in p1 and "|info" not in p1
+
+        # Stage 2/3 мають містити явний формат <flag>, <footnote> та правило <previous_context>
+        assert "<flag paragraph_index=" in p2
+        assert "<previous_context>" in p2
+        assert "<flag paragraph_index=" in p3
+        assert '<footnote marker="[1]">' in p3
+        assert "<previous_context>" in p3
+
+
+def test_latin_cyrillic_word_boundary_vs_korean_stem_matching(seeded_engine: Engine) -> None:
+    project_id = _create_project(seeded_engine)
+    service = GlossaryService(engine=seeded_engine)
+
+    created = service.upsert_extracted_terms(
+        project_id,
+        1,
+        [
+            ExtractedTermInput(
+                original_term="Art",
+                translated_term="Мистецтво",
+                aliases=("Бос",),
+                category="skill",
+            ),
+            ExtractedTermInput(
+                original_term="김독자",
+                translated_term="Кім Докча",
+                category="character",
+            ),
+        ],
+    )
+    art_term = next(t for t in created if t.original_term == "Art")
+    assert art_term.id is not None
+
+    # Латинське "Art" не повинно спрацьовувати всередині "start" / "article" / "босоніж"
+    assert service.filter_for_text(project_id, "They will start reading an article босоніж.") == []
+    # Окреме слово "Art" або "Бос" із пунктуацією має спрацювати
+    assert [t.original_term for t in service.filter_for_text(project_id, "The Art of Sword!")] == [
+        "Art"
+    ]
+    assert [t.original_term for t in service.filter_for_text(project_id, "Увійшов Бос.")] == ["Art"]
+
+    # Корейська основа з аглютинативними суфіксами (김독자가 / 김독자는) має знаходитися
+    matched_ko = service.filter_for_text(project_id, "김독자가 조용히 말했다.")
+    assert [t.original_term for t in matched_ko] == ["김독자"]
+
+    # find_affected_chapters також дотримується меж слів для латиниці/кирилиці
+    with get_session(seeded_engine) as session:
+        session.add_all(
+            [
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=1,
+                    title="Ch 1",
+                    raw_text="Start of the journey",
+                    draft_text="Початок подорожі босоніж",
+                    content_hash="wb_h1",
+                ),
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=2,
+                    title="Ch 2",
+                    raw_text="Start and then Art.",
+                    draft_text="Спочатку старт, а потім Мистецтво.",
+                    content_hash="wb_h2",
+                ),
+            ]
+        )
+
+    affected = service.find_affected_chapters(project_id, art_term.id)
+    assert [ch.chapter_number for ch in affected] == [2]
+
+
+def test_upsert_skips_empty_translation_and_upgrades_other_category(seeded_engine: Engine) -> None:
+    project_id = _create_project(seeded_engine)
+    service = GlossaryService(engine=seeded_engine)
+
+    initial = service.upsert_extracted_terms(
+        project_id,
+        1,
+        [
+            ExtractedTermInput(original_term="EmptyTrans", translated_term="   "),
+            ExtractedTermInput(
+                original_term="Excalibur",
+                translated_term="Екскалібур",
+                category="other",
+            ),
+        ],
+    )
+    assert [t.original_term for t in initial] == ["Excalibur"]
+    assert initial[0].category == "other"
+
+    updated = service.upsert_extracted_terms(
+        project_id,
+        2,
+        [
+            ExtractedTermInput(
+                original_term="Excalibur",
+                translated_term="Екскалібур",
+                category="item",
+            ),
+            ExtractedTermInput(original_term="AnotherEmpty", translated_term=""),
+        ],
+    )
+    assert len(updated) == 1
+    assert updated[0].original_term == "Excalibur"
+    assert updated[0].category == "item"
+
+
+def test_chronology_rejects_overlapping_arcs_and_skips_whitespace_summaries(
+    seeded_engine: Engine,
+) -> None:
+    project_id = _create_project(seeded_engine)
+    other_project_id = _create_project(seeded_engine, "Other Novel")
+    chrono = ChronologyService(engine=seeded_engine)
+
+    chrono.save_arc_summary(
+        project_id,
+        start_chapter=1,
+        end_chapter=10,
+        summary_text="Перша арка.",
+    )
+
+    for start_ch, end_ch in ((1, 10), (10, 15), (5, 8), (1, 20)):
+        with pytest.raises(GlossaryError):
+            chrono.save_arc_summary(
+                project_id,
+                start_chapter=start_ch,
+                end_chapter=end_ch,
+                summary_text="Перетин.",
+            )
+
+    # Інший проєкт і суміжна арка [11, 20] дозволені
+    chrono.save_arc_summary(
+        project_id,
+        start_chapter=11,
+        end_chapter=20,
+        summary_text="Друга арка.",
+    )
+    chrono.save_arc_summary(
+        other_project_id,
+        start_chapter=1,
+        end_chapter=10,
+        summary_text="Арка іншого проєкту.",
+    )
+
+    with get_session(seeded_engine) as session:
+        session.add_all(
+            [
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=1,
+                    title="Ch 1",
+                    raw_text="raw 1",
+                    chapter_summary="Валідне саммарі 1.",
+                    content_hash="ws_1",
+                ),
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=2,
+                    title="Ch 2",
+                    raw_text="raw 2",
+                    chapter_summary="   \n\t  ",
+                    content_hash="ws_2",
+                ),
+                Chapter(
+                    project_id=project_id,
+                    chapter_number=3,
+                    title="Ch 3",
+                    raw_text="raw 3",
+                    chapter_summary="Валідне саммарі 3.",
+                    content_hash="ws_3",
+                ),
+            ]
+        )
+
+    recent = chrono.get_recent_chapter_summaries(project_id, before_chapter=4, window_size=10)
+    assert [ch.chapter_number for ch in recent] == [1, 3]

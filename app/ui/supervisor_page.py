@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -20,7 +21,13 @@ from app.services.workspace_service import (
     SystemEventDTO,
     WorkspaceService,
 )
-from app.ui.theme import build_page_shell, render_empty_state
+from app.ui.theme import (
+    build_page_shell,
+    clear_pinned_project_if_matches,
+    get_pinned_project,
+    render_empty_state,
+    safe_notify,
+)
 
 _EVENT_LEVEL_OPTIONS: dict[str, str] = {
     "all": "Усі рівні",
@@ -64,11 +71,25 @@ _ACTIVE_BATCH_STATES: frozenset[str] = frozenset({"submitted", "in_progress"})
 class _SupervisorPageState:
     """Локальний стан сторінки Супервізора та фонових операцій."""
 
+    scope_project_id: int | None = None
     selected_audit_project_id: int | None = None
     use_llm_audit: bool = True
     audit_report: SupervisorAuditReport | None = None
     event_level_filter: str = "all"
     unresolved_only: bool = True
+
+
+def _resolve_initial_audit_project_id(
+    route_project_id: int | None,
+    projects: list[ProjectCardDTO],
+    pinned_project_id: int | None,
+) -> int | None:
+    """Визначає початковий проєкт для глибокого аудиту за маршрутом або закріпленням."""
+    if route_project_id is not None:
+        return route_project_id
+    if pinned_project_id is not None and any(p.id == pinned_project_id for p in projects):
+        return pinned_project_id
+    return projects[0].id if projects else None
 
 
 def _render_badge(*, icon: str, text: str, badge_cls: str) -> None:
@@ -87,8 +108,21 @@ def _navigate_to(target: str) -> Callable[[], None]:
     return _go
 
 
+def _close_dialog(dialog: ui.dialog) -> None:
+    """Закриває модальний діалог і видаляє його з DOM NiceGUI."""
+    if not dialog.is_deleted:
+        dialog.close()
+        dialog.delete()
+
+
+def _bind_dialog_cleanup(dialog: ui.dialog) -> None:
+    """Гарантує видалення діалогу при закритті (Esc або клік зовні)."""
+    dialog.on("hide", lambda: dialog.delete() if not dialog.is_deleted else None)
+
+
 def _render_missing_project(project_id: int, message: str) -> None:
     """Рендерить коректний порожній стан, якщо запитаний проєкт не знайдено."""
+    clear_pinned_project_if_matches(project_id)
     build_page_shell(
         page_title=f"Проєкт #{project_id} не знайдено",
         active_nav="supervisor",
@@ -104,14 +138,14 @@ def _render_missing_project(project_id: int, message: str) -> None:
     )
 
 
-def _resolve_event_and_refresh(
+async def _resolve_event_and_refresh(
     service: WorkspaceService,
     event_id: int,
     refresh_events: Callable[[], Any],
 ) -> None:
-    """Позначає системну подію вирішеною та оновлює секції подій."""
+    """Позначає системну подію вирішеною у фоновому потоці та оновлює секції подій."""
     try:
-        service.resolve_system_event(event_id)
+        await asyncio.to_thread(service.resolve_system_event, event_id)
     except AmalgamError as exc:
         ui.notify(str(exc), type="negative")
         return
@@ -156,13 +190,13 @@ def _render_critical_banner_card(
             ).props("outline").classes("min-h-[36px]")
 
 
-def _render_critical_alerts_list(
+async def _render_critical_alerts_list(
     service: WorkspaceService,
     project_id: int | None,
     refresh_events: Callable[[], Any],
 ) -> None:
     """Рендерить блок невирішених критичних сповіщень Супервізора."""
-    events_list = service.get_unresolved_critical_events(project_id)
+    events_list = await asyncio.to_thread(service.get_unresolved_critical_events, project_id)
     if not events_list:
         with ui.row().classes(
             "w-full items-center gap-2 p-3 rounded-lg border "
@@ -190,7 +224,7 @@ async def _handle_deep_audit_click(
         fixed_project_id if fixed_project_id is not None else state.selected_audit_project_id
     )
     if target_project_id is None:
-        ui.notify("Оберіть проєкт для запуску глибокого аудиту.", type="warning")
+        safe_notify(audit_btn, "Оберіть проєкт для запуску глибокого аудиту.", type="warning")
         return
 
     audit_btn.disable()
@@ -201,45 +235,253 @@ async def _handle_deep_audit_click(
             use_llm=state.use_llm_audit,
         )
     except AmalgamError as exc:
-        ui.notify(str(exc), type="negative")
+        safe_notify(audit_btn, str(exc), type="negative")
         return
     finally:
-        audit_btn.enable()
+        with contextlib.suppress(RuntimeError):
+            audit_btn.enable()
 
     state.audit_report = report
-    refresh_audit()
-    ui.notify(
+    try:
+        refresh_audit()
+    except RuntimeError:
+        return
+    safe_notify(
+        audit_btn,
         f"Глибокий аудит завершено (знахідок: {len(report.findings)}).",
         type="positive",
     )
 
 
-async def _handle_finding_reedit(
+def _build_finding_deep_link(project_id: int | None, finding: SupervisorFinding) -> str:
+    """Формує Deep Link для знахідки Супервізора або повертає наявний."""
+    if finding.deep_link:
+        return finding.deep_link
+    if project_id is None:
+        return ""
+    if finding.suggested_action == "confirm_term" and finding.term_id is not None:
+        return f"/project/{project_id}/glossary?term_id={finding.term_id}"
+    if finding.chapter_id is not None:
+        base = f"/project/{project_id}/reader/{finding.chapter_id}"
+        if finding.paragraph_index is not None:
+            return f"{base}?paragraph={finding.paragraph_index}"
+        return base
+    return ""
+
+
+async def _handle_unlock_breaker(
     service: WorkspaceService,
-    finding: SupervisorFinding,
-    reedit_btn: ui.button,
+    project_id: int,
+    unlock_btn: ui.button,
+    refresh_after: Callable[[], Any],
 ) -> None:
-    """Запускає точкову перередактуру глави за знахідкою Супервізора."""
-    if finding.chapter_id is None:
-        return
-    directive = f"{finding.title}: {finding.summary}".strip()
-    reedit_btn.disable()
+    """Розблоковує circuit breaker конвеєра у фоновому потоці."""
+    unlock_btn.disable()
     try:
-        await asyncio.to_thread(
-            service.request_targeted_reedit,
-            finding.chapter_id,
-            directive=directive,
-        )
+        await asyncio.to_thread(service.unlock_circuit_breaker, project_id)
     except AmalgamError as exc:
         ui.notify(str(exc), type="negative")
         return
     finally:
-        reedit_btn.enable()
+        unlock_btn.enable()
+    ui.notify("Запобіжник конвеєра розблоковано.", type="positive")
+    refresh_after()
 
-    ui.notify("Главу успішно відправлено та перередаговано.", type="positive")
+
+def _open_confirm_term_dialog(
+    service: WorkspaceService,
+    finding: SupervisorFinding,
+    refresh_after: Callable[[], Any],
+) -> None:
+    """Відкриває модальний діалог затвердження терміна глосарію за знахідкою Супервізора."""
+    if finding.term_id is None:
+        return
+    term_id = finding.term_id
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-md p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
+        ui.label("Підтвердження терміна глосарію").classes("text-lg font-bold")
+        ui.label(finding.title).classes("text-sm font-semibold")
+        ui.label(finding.summary).classes("text-sm text-[var(--amalgam-text-muted)]")
+        translated_input = ui.input(
+            label="Уточнений переклад (необов'язково)",
+            placeholder="Залиште порожнім, щоб затвердити поточний варіант",
+        ).classes("w-full")
+
+        async def _submit() -> None:
+            override = str(translated_input.value or "").strip() or None
+            confirm_btn.disable()
+            try:
+                await asyncio.to_thread(
+                    service.confirm_glossary_term,
+                    term_id,
+                    translated_term=override,
+                )
+            except AmalgamError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            finally:
+                confirm_btn.enable()
+            _close_dialog(dialog)
+            refresh_after()
+            ui.notify("Термін глосарію затверджено.", type="positive")
+
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            ui.button("Скасувати", on_click=lambda: _close_dialog(dialog)).props("flat")
+            confirm_btn = ui.button(
+                "Підтвердити термін",
+                icon="check_circle",
+                color="positive",
+            ).classes("min-h-[38px]")
+        confirm_btn.on_click(_submit)
+    dialog.open()
 
 
-def _render_finding_card(service: WorkspaceService, finding: SupervisorFinding) -> None:
+def _open_targeted_reedit_dialog(
+    service: WorkspaceService,
+    finding: SupervisorFinding,
+) -> None:
+    """Відкриває модальний діалог запуску точкової перередактури глави."""
+    if finding.chapter_id is None:
+        return
+    chapter_id = finding.chapter_id
+    default_directive = f"{finding.title}: {finding.summary}".strip()
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
+        ui.label("Точкова перередактура глави").classes("text-lg font-bold")
+        ui.label(finding.title).classes("text-sm font-medium text-[var(--amalgam-text-muted)]")
+        directive_input = ui.textarea(
+            label="Директива для редактора (Етап 3)",
+            value=default_directive,
+        ).classes("w-full")
+        force_checkbox = ui.checkbox("Перезаписати главу з ручною правкою", value=False)
+
+        async def _submit() -> None:
+            directive = str(directive_input.value or "").strip()
+            if not directive:
+                ui.notify("Вкажіть директиву для перередактури.", type="warning")
+                return
+            submit_btn.disable()
+            try:
+                await asyncio.to_thread(
+                    service.request_targeted_reedit,
+                    chapter_id,
+                    directive=directive,
+                    force_overwrite=bool(force_checkbox.value),
+                )
+            except AmalgamError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            finally:
+                submit_btn.enable()
+            _close_dialog(dialog)
+            ui.notify("Главу успішно відправлено та перередаговано.", type="positive")
+
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            ui.button("Скасувати", on_click=lambda: _close_dialog(dialog)).props("flat")
+            submit_btn = ui.button(
+                "Запустити перередактуру",
+                icon="auto_fix_high",
+                color="primary",
+            ).classes("min-h-[38px]")
+        submit_btn.on_click(_submit)
+    dialog.open()
+
+
+def _render_finding_actions(
+    service: WorkspaceService,
+    finding: SupervisorFinding,
+    project_id: int | None,
+    refresh_after: Callable[[], Any],
+) -> None:
+    """Рендерить контекстні кнопки дій відповідно до suggested_action знахідки."""
+    target_link = _build_finding_deep_link(project_id, finding)
+    action = finding.suggested_action
+
+    with ui.row().classes("items-center gap-2 flex-wrap mt-1"):
+        if action == "unlock_breaker":
+            if project_id is not None:
+                unlock_btn = ui.button(
+                    "Розблокувати конвеєр",
+                    icon="lock_open",
+                    color="warning",
+                ).props("dense").classes("min-h-[34px]")
+                unlock_btn.on_click(
+                    lambda pid=project_id, b=unlock_btn: _handle_unlock_breaker(
+                        service, pid, b, refresh_after
+                    )
+                )
+            if target_link:
+                ui.button(
+                    "Перейти до проблеми",
+                    icon="link",
+                    on_click=_navigate_to(target_link),
+                ).props("flat dense").classes("min-h-[34px]")
+            return
+
+        if action == "confirm_term":
+            if finding.term_id is not None:
+                ui.button(
+                    "Підтвердити термін",
+                    icon="check_circle",
+                    color="positive",
+                    on_click=lambda f=finding: _open_confirm_term_dialog(
+                        service, f, refresh_after
+                    ),
+                ).props("dense").classes("min-h-[34px]")
+            if target_link:
+                ui.button(
+                    "Відкрити в глосарії",
+                    icon="menu_book",
+                    on_click=_navigate_to(target_link),
+                ).props("outline dense").classes("min-h-[34px]")
+            return
+
+        if action == "targeted_reedit":
+            if finding.chapter_id is not None:
+                ui.button(
+                    "Точкова перередактура",
+                    icon="auto_fix_high",
+                    color="primary",
+                    on_click=lambda f=finding: _open_targeted_reedit_dialog(service, f),
+                ).props("dense").classes("min-h-[34px]")
+            if target_link:
+                ui.button(
+                    "Відкрити в читалці",
+                    icon="menu_book",
+                    on_click=_navigate_to(target_link),
+                ).props("outline dense").classes("min-h-[34px]")
+            return
+
+        if action == "manual_review":
+            if target_link:
+                ui.button(
+                    "Перевірити вручну",
+                    icon="open_in_new",
+                    on_click=_navigate_to(target_link),
+                ).props("outline dense").classes("min-h-[34px]")
+            if finding.chapter_id is not None:
+                ui.button(
+                    "Точкова перередактура",
+                    icon="auto_fix_high",
+                    on_click=lambda f=finding: _open_targeted_reedit_dialog(service, f),
+                ).props("flat dense").classes("min-h-[34px]")
+            return
+
+        if target_link:
+            ui.button(
+                "Перейти до проблеми",
+                icon="link",
+                on_click=_navigate_to(target_link),
+            ).props("flat dense").classes("min-h-[34px]")
+
+
+def _render_finding_card(
+    service: WorkspaceService,
+    finding: SupervisorFinding,
+    project_id: int | None,
+    refresh_after: Callable[[], Any],
+) -> None:
     """Рендерить картку окремої знахідки AI-Супервізора з Deep Link та діями."""
     sev_label, sev_icon, sev_cls = _FINDING_SEVERITY_META.get(
         finding.severity,
@@ -264,26 +506,13 @@ def _render_finding_card(service: WorkspaceService, finding: SupervisorFinding) 
         ui.label(finding.title).classes("text-sm font-semibold")
         ui.label(finding.summary).classes("text-sm text-[var(--amalgam-text-muted)]")
 
-        with ui.row().classes("items-center gap-2 flex-wrap mt-1"):
-            if finding.deep_link:
-                ui.button(
-                    "Перейти до проблеми",
-                    icon="link",
-                    on_click=_navigate_to(finding.deep_link),
-                ).props("flat dense").classes("min-h-[34px]")
-            if finding.chapter_id is not None:
-                reedit_btn = ui.button(
-                    "Відправити на перередактуру",
-                    icon="auto_fix_high",
-                ).props("outline dense").classes("min-h-[34px]")
-                reedit_btn.on_click(
-                    lambda f=finding, b=reedit_btn: _handle_finding_reedit(service, f, b)
-                )
+        _render_finding_actions(service, finding, project_id, refresh_after)
 
 
 def _render_audit_report_content(
     service: WorkspaceService,
     report: SupervisorAuditReport | None,
+    refresh_after: Callable[[], Any],
 ) -> None:
     """Рендерить підсумок і згруповані знахідки глибокого аудиту."""
     if report is None:
@@ -334,28 +563,28 @@ def _render_audit_report_content(
                     badge_cls=sev_cls,
                 )
             for finding in grouped:
-                _render_finding_card(service, finding)
+                _render_finding_card(service, finding, report.project_id, refresh_after)
 
 
 def _render_audit_project_picker(
     project_id: int | None,
     projects: list[ProjectCardDTO],
     state: _SupervisorPageState,
-) -> None:
+) -> ui.select | None:
     """Рендерить вибір проєкту для аудиту або фіксує поточний проєкт."""
     if project_id is not None:
         state.selected_audit_project_id = project_id
-        return
+        return None
     if not projects:
         ui.label("Створіть проєкт, щоб запускати глибокий аудит.").classes(
             "text-sm text-[var(--amalgam-text-muted)]"
         )
-        return
+        return None
 
     options = {p.id: p.title for p in projects}
     if state.selected_audit_project_id not in options:
         state.selected_audit_project_id = projects[0].id
-    ui.select(
+    return ui.select(
         options=options,
         value=state.selected_audit_project_id,
         label="Проєкт для аудиту",
@@ -372,8 +601,10 @@ def _render_audit_section(
     project_id: int | None,
     projects: list[ProjectCardDTO],
     state: _SupervisorPageState,
-) -> None:
+    refresh_events_and_alerts: Callable[[], Any],
+) -> ui.select | None:
     """Рендерить секцію глибокого аудиту AI-Супервізора."""
+    audit_project_select: ui.select | None = None
     with ui.card().classes("amalgam-card w-full p-5 gap-4"):
         with ui.row().classes("items-center gap-2"):
             ui.icon("manage_search", size="24px")
@@ -383,10 +614,12 @@ def _render_audit_section(
 
         @ui.refreshable
         def audit_results_area() -> None:
-            _render_audit_report_content(service, state.audit_report)
+            _render_audit_report_content(
+                service, state.audit_report, refresh_events_and_alerts
+            )
 
         with ui.row().classes("w-full items-center gap-4 flex-wrap"):
-            _render_audit_project_picker(project_id, projects, state)
+            audit_project_select = _render_audit_project_picker(project_id, projects, state)
             ui.switch(
                 "Використовувати LLM-аудит (якщо налаштована модель)",
                 value=state.use_llm_audit,
@@ -403,6 +636,7 @@ def _render_audit_section(
 
         ui.separator().classes("my-1")
         audit_results_area()
+    return audit_project_select
 
 
 def _render_event_card(
@@ -459,17 +693,18 @@ def _render_event_card(
                 ).props("outline dense").classes("min-h-[36px]")
 
 
-def _render_events_list(
+async def _render_events_list(
     service: WorkspaceService,
     project_id: int | None,
     state: _SupervisorPageState,
     refresh_events: Callable[[], Any],
 ) -> None:
-    """Завантажує та рендерить відфільтрований список системних подій."""
+    """Завантажує у фоновому потоці та рендерить відфільтрований список системних подій."""
     selected_level = (
         EventLevel(state.event_level_filter) if state.event_level_filter != "all" else None
     )
-    events_list = service.list_system_events(
+    events_list = await asyncio.to_thread(
+        service.list_system_events,
         project_id,
         level=selected_level,
         unresolved_only=state.unresolved_only,
@@ -488,7 +723,7 @@ def _render_events_list(
             _render_event_card(service, evt, refresh_events)
 
 
-def _render_events_section(
+async def _render_events_section(
     service: WorkspaceService,
     project_id: int | None,
     state: _SupervisorPageState,
@@ -530,7 +765,7 @@ def _render_events_section(
                 on_change=_on_unresolved_change,
             )
 
-        events_area()
+        await events_area()
 
 
 async def _handle_poll_batches(
@@ -608,13 +843,13 @@ def _render_batch_job_card(
             )
 
 
-def _render_batch_jobs_list(
+async def _render_batch_jobs_list(
     service: WorkspaceService,
     project_id: int | None,
     refresh_batches_and_events: Callable[[], Any],
 ) -> None:
     """Рендерить список фонових Batch-завдань."""
-    jobs = service.list_batch_jobs(project_id)
+    jobs = await asyncio.to_thread(service.list_batch_jobs, project_id)
     if not jobs:
         render_empty_state(
             icon="sync",
@@ -654,6 +889,7 @@ def _open_restore_backup_dialog(
 ) -> None:
     """Відкриває діалог підтвердження відновлення бази даних із бекапу."""
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-md p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
         with ui.row().classes("items-center gap-2"):
             ui.icon("warning", size="24px")
             ui.label("Підтвердження відновлення БД").classes("text-lg font-bold")
@@ -661,12 +897,6 @@ def _open_restore_backup_dialog(
             f"Відновити базу даних із файлу «{backup.filename}»? "
             "Поточний стан БД буде перезаписано даними цієї копії."
         ).classes("text-sm text-[var(--amalgam-text-muted)]")
-
-        confirm_btn = ui.button(
-            "Відновити",
-            icon="restore",
-            color="negative",
-        ).classes("min-h-[38px]")
 
         async def _confirm_restore() -> None:
             confirm_btn.disable()
@@ -677,13 +907,18 @@ def _open_restore_backup_dialog(
                 return
             finally:
                 confirm_btn.enable()
-            dialog.close()
+            _close_dialog(dialog)
             refresh_after_restore()
             ui.notify(f"Базу даних відновлено з «{backup.filename}».", type="positive")
 
-        confirm_btn.on_click(_confirm_restore)
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
-            ui.button("Скасувати", on_click=dialog.close).props("flat")
+            ui.button("Скасувати", on_click=lambda: _close_dialog(dialog)).props("flat")
+            confirm_btn = ui.button(
+                "Відновити",
+                icon="restore",
+                color="negative",
+            ).classes("min-h-[38px]")
+        confirm_btn.on_click(_confirm_restore)
     dialog.open()
 
 
@@ -713,12 +948,12 @@ def _render_backup_row(
         ).props("outline dense").classes("min-h-[34px]")
 
 
-def _render_backups_list(
+async def _render_backups_list(
     service: WorkspaceService,
     refresh_after_restore: Callable[[], Any],
 ) -> None:
     """Рендерить список резервних копій БД SQLite WAL."""
-    backups = service.list_backups()
+    backups = await asyncio.to_thread(service.list_backups)
     if not backups:
         render_empty_state(
             icon="backup",
@@ -732,12 +967,12 @@ def _render_backups_list(
             _render_backup_row(service, backup, refresh_after_restore)
 
 
-def _render_batches_card(
+async def _render_batches_card(
     service: WorkspaceService,
-    project_id: int | None,
+    get_project_id: Callable[[], int | None],
     refresh_all: Callable[[], Any],
-) -> None:
-    """Рендерить картку фонових завдань Batch API."""
+) -> Callable[[], Any]:
+    """Рендерить картку фонових завдань Batch API та повертає колбек оновлення списку."""
     with ui.card().classes("amalgam-card flex-1 min-w-[320px] p-5 gap-4"):
         with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
             with ui.row().classes("items-center gap-2"):
@@ -745,10 +980,10 @@ def _render_batches_card(
                 ui.html("Batch API завдання", tag="h2").classes("text-lg font-semibold m-0")
 
             @ui.refreshable
-            def batches_area() -> None:
-                _render_batch_jobs_list(
+            async def batches_area() -> None:
+                await _render_batch_jobs_list(
                     service,
-                    project_id,
+                    get_project_id(),
                     lambda: (batches_area.refresh(), refresh_all()),
                 )
 
@@ -761,10 +996,11 @@ def _render_batches_card(
                 )
             )
 
-        batches_area()
+        await batches_area()
+    return batches_area.refresh
 
 
-def _render_backups_card(
+async def _render_backups_card(
     service: WorkspaceService,
     refresh_all: Callable[[], Any],
 ) -> None:
@@ -776,8 +1012,8 @@ def _render_backups_card(
                 ui.html("WAL-бекапи БД", tag="h2").classes("text-lg font-semibold m-0")
 
             @ui.refreshable
-            def backups_area() -> None:
-                _render_backups_list(
+            async def backups_area() -> None:
+                await _render_backups_list(
                     service,
                     lambda: (backups_area.refresh(), refresh_all()),
                 )
@@ -790,26 +1026,67 @@ def _render_backups_card(
                 lambda: _handle_create_backup(service, backup_btn, backups_area.refresh)
             )
 
-        backups_area()
+        await backups_area()
 
 
-def _render_background_operations_section(
+async def _render_background_operations_section(
     service: WorkspaceService,
-    project_id: int | None,
+    get_project_id: Callable[[], int | None],
     refresh_all: Callable[[], Any],
-) -> None:
+) -> Callable[[], Any]:
     """Рендерить секцію фонових операцій: Batch API та WAL-бекапи."""
     with ui.row().classes("w-full gap-6 items-start flex-wrap"):
-        _render_batches_card(service, project_id, refresh_all)
-        _render_backups_card(service, refresh_all)
+        batches_refresh = await _render_batches_card(service, get_project_id, refresh_all)
+        await _render_backups_card(service, refresh_all)
+    return batches_refresh
 
 
-def _render_supervisor_view(service: WorkspaceService, project_id: int | None) -> None:
+def _render_scope_filter_card(
+    projects: list[ProjectCardDTO],
+    state: _SupervisorPageState,
+    on_scope_change: Callable[[int | None], Any],
+) -> None:
+    """Рендерить компактний фільтр проєкту на єдиній сторінці Супервізора."""
+    options: dict[int, str] = {0: "Усі проєкти"}
+    for item in projects:
+        options[item.id] = item.title
+
+    initial_val = state.scope_project_id if state.scope_project_id in options else 0
+    with (
+        ui.card().classes("amalgam-card !min-h-0 w-full p-4"),
+        ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"),
+    ):
+        with ui.row().classes("items-center gap-2"):
+            ui.icon("filter_alt", size="20px")
+            ui.label("Фільтр центру уваги").classes("text-sm font-semibold")
+        ui.select(
+            options=options,
+            value=initial_val,
+            label="Проєкт",
+            on_change=lambda e: on_scope_change(
+                None if e.value in (None, 0, "0") else int(e.value)
+            ),
+        ).classes("min-w-[260px]")
+
+
+def _normalize_event_level_filter(raw_level: str | None) -> str:
+    """Нормалізує query-параметр фільтра рівня подій до канонічного ключа селектора."""
+    cleaned = str(raw_level or "all").strip().lower()
+    lookup = {key.lower(): key for key in _EVENT_LEVEL_OPTIONS}
+    return lookup.get(cleaned, "all")
+
+
+async def _render_supervisor_view(
+    service: WorkspaceService,
+    project_id: int | None,
+    *,
+    initial_level: str | None = None,
+) -> None:
     """Будує сторінку Центру уваги (AI-Супервізора) для всіх проєктів або одного проєкту."""
     project: ProjectCardDTO | None = None
     if project_id is not None:
         try:
-            project = service.get_project_card(project_id)
+            project = await asyncio.to_thread(service.get_project_card, project_id)
         except AmalgamError as exc:
             _render_missing_project(project_id, str(exc))
             return
@@ -826,40 +1103,81 @@ def _render_supervisor_view(service: WorkspaceService, project_id: int | None) -
         project_title=project.title if project is not None else None,
     )
 
-    state = _SupervisorPageState(selected_audit_project_id=project_id)
-    projects = [] if project_id is not None else service.list_project_cards()
+    projects = [] if project_id is not None else await asyncio.to_thread(service.list_project_cards)
+    pinned = get_pinned_project()
+    state = _SupervisorPageState(
+        scope_project_id=project_id,
+        selected_audit_project_id=_resolve_initial_audit_project_id(
+            project_id,
+            projects,
+            pinned[0] if pinned is not None else None,
+        ),
+        event_level_filter=_normalize_event_level_filter(initial_level),
+    )
+
+    batches_refresh_holder: list[Callable[[], Any]] = []
+    audit_select_holder: list[ui.select | None] = [None]
 
     @ui.refreshable
-    def critical_area() -> None:
-        _render_critical_alerts_list(service, project_id, refresh_events_and_alerts)
+    async def critical_area() -> None:
+        await _render_critical_alerts_list(
+            service, state.scope_project_id, refresh_events_and_alerts
+        )
 
     @ui.refreshable
-    def events_area() -> None:
-        _render_events_list(service, project_id, state, refresh_events_and_alerts)
+    async def events_area() -> None:
+        await _render_events_list(
+            service, state.scope_project_id, state, refresh_events_and_alerts
+        )
 
     def refresh_events_and_alerts() -> None:
         critical_area.refresh()
         events_area.refresh()
 
+    def _on_scope_change(selected_scope: int | None) -> None:
+        state.scope_project_id = selected_scope
+        if selected_scope is not None:
+            state.selected_audit_project_id = selected_scope
+            audit_select = audit_select_holder[0]
+            if audit_select is not None and not audit_select.is_deleted:
+                audit_select.set_value(selected_scope)
+        critical_area.refresh()
+        events_area.refresh()
+        for refresh_batches in batches_refresh_holder:
+            refresh_batches()
+
     with ui.column().classes("w-full max-w-6xl gap-6"):
+        if project_id is None and projects:
+            _render_scope_filter_card(projects, state, _on_scope_change)
+
         with ui.card().classes("amalgam-card w-full p-5 gap-4"):
             with ui.row().classes("items-center gap-2"):
                 ui.icon("error", size="24px")
                 ui.html("Критичні сповіщення", tag="h2").classes("text-lg font-semibold m-0")
-            critical_area()
+            await critical_area()
 
-        _render_audit_section(service, project_id, projects, state)
-        _render_events_section(service, project_id, state, events_area, refresh_events_and_alerts)
-        _render_background_operations_section(service, project_id, refresh_events_and_alerts)
+        audit_select_holder[0] = _render_audit_section(
+            service, project_id, projects, state, refresh_events_and_alerts
+        )
+        await _render_events_section(
+            service, state.scope_project_id, state, events_area, refresh_events_and_alerts
+        )
+        batches_refresh_holder.append(
+            await _render_background_operations_section(
+                service,
+                lambda: state.scope_project_id,
+                refresh_events_and_alerts,
+            )
+        )
 
 
 def register_supervisor_page(service: WorkspaceService) -> None:
     """Реєструє маршрути Центру уваги (Супервізора) в NiceGUI."""
 
     @ui.page("/supervisor")
-    def _global_supervisor_page() -> None:
-        _render_supervisor_view(service, None)
+    async def _global_supervisor_page(level: str | None = None) -> None:
+        await _render_supervisor_view(service, None, initial_level=level)
 
     @ui.page("/project/{project_id}/supervisor")
-    def _project_supervisor_page(project_id: int) -> None:
-        _render_supervisor_view(service, project_id)
+    async def _project_supervisor_page(project_id: int) -> None:
+        await _render_supervisor_view(service, project_id)

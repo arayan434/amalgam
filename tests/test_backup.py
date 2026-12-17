@@ -177,3 +177,144 @@ def test_backup_module_never_uses_shutil_copy() -> None:
     source_text = backup_source.read_text(encoding="utf-8")
     assert "shutil.copy" not in source_text
     assert "import shutil" not in source_text
+
+
+def test_create_backup_is_atomic_and_rejects_corrupt_output(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.backup as backup_mod
+
+    db_path = tmp_data_dir / "atomic.db"
+    backups_dir = tmp_data_dir / "backups"
+    engine = create_db_engine(db_path)
+
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Atomic Test"))
+
+        service = BackupService(db_path=db_path, backups_dir=backups_dir)
+
+        replace_calls: list[tuple[Path, Path]] = []
+        orig_replace = os.replace
+
+        def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            src_p = Path(src)
+            dst_p = Path(dst)
+            assert src_p.parent == backups_dir.resolve()
+            assert src_p.name.endswith(".tmp")
+            assert src_p.exists()
+            replace_calls.append((src_p, dst_p))
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(backup_mod.os, "replace", spy_replace)
+        info = service.create_backup(label="atomic_ok")
+        assert len(replace_calls) == 1
+        assert info.file_path.exists()
+        assert list(backups_dir.glob("*.tmp")) == []
+
+        # Якщо PRAGMA quick_check виявляє пошкодження, temp-файл видаляється, а .db не з'являється
+        def fake_corrupt_backup(
+            _src: Path,
+            dst: Path,
+            *,
+            timeout_seconds: float,
+        ) -> None:
+            dst.write_text("corrupted sqlite payload", encoding="utf-8")
+
+        monkeypatch.setattr(backup_mod, "_run_sqlite_backup", fake_corrupt_backup)
+        with pytest.raises(BackupError):
+            service.create_backup(label="atomic_fail")
+
+        assert list(backups_dir.glob("*.tmp")) == []
+        assert len(service.list_backups()) == 1
+    finally:
+        engine.dispose()
+
+
+def test_restore_backup_pre_restore_snapshot_and_corrupt_guard(tmp_data_dir: Path) -> None:
+    db_path = tmp_data_dir / "guard_restore.db"
+    backups_dir = tmp_data_dir / "backups"
+    engine = create_db_engine(db_path)
+
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="V1 State"))
+
+        service = BackupService(db_path=db_path, backups_dir=backups_dir, retention_count=5)
+        v1_backup = service.create_backup(label="v1")
+
+        with get_session(engine) as session:
+            proj = session.exec(select(Project)).one()
+            proj.title = "V2 State"
+            session.add(proj)
+    finally:
+        engine.dispose()
+
+    # Пошкоджений бекап має бути відхилений ДО зміни активної БД і без pre_restore бекапу
+    corrupt_file = backups_dir / "amalgam_backup_20260101_000000_000000.corrupt.db"
+    corrupt_file.write_text("not a sqlite file", encoding="utf-8")
+    with pytest.raises(BackupError):
+        service.restore_backup(corrupt_file.name)
+
+    assert not any(".pre_restore." in item.filename for item in service.list_backups())
+
+    verify_before = create_db_engine(db_path)
+    try:
+        with get_session(verify_before) as session:
+            assert session.exec(select(Project)).one().title == "V2 State"
+    finally:
+        verify_before.dispose()
+
+    corrupt_file.unlink()
+
+    # Валідне відновлення створює pre_restore знімок стану V2 та відновлює V1
+    service.restore_backup(v1_backup.filename)
+
+    pre_restore_backups = [
+        item for item in service.list_backups() if ".pre_restore." in item.filename
+    ]
+    assert len(pre_restore_backups) == 1
+
+    with closing(sqlite3.connect(str(pre_restore_backups[0].file_path))) as pre_conn:
+        pre_titles = pre_conn.execute("SELECT title FROM projects;").fetchall()
+    assert pre_titles == [("V2 State",)]
+
+    verify_after = create_db_engine(db_path)
+    try:
+        with get_session(verify_after) as session:
+            assert session.exec(select(Project)).one().title == "V1 State"
+    finally:
+        verify_after.dispose()
+
+
+def test_restore_backup_works_even_at_retention_limit_one(tmp_data_dir: Path) -> None:
+    db_path = tmp_data_dir / "retention_one.db"
+    backups_dir = tmp_data_dir / "backups"
+    engine = create_db_engine(db_path)
+
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Saved State"))
+
+        service = BackupService(db_path=db_path, backups_dir=backups_dir, retention_count=1)
+        backup = service.create_backup(label="only")
+
+        with get_session(engine) as session:
+            proj = session.exec(select(Project)).one()
+            proj.title = "Dirty State"
+            session.add(proj)
+    finally:
+        engine.dispose()
+
+    service.restore_backup(backup.filename)
+
+    verify_engine = create_db_engine(db_path)
+    try:
+        with get_session(verify_engine) as session:
+            assert session.exec(select(Project)).one().title == "Saved State"
+    finally:
+        verify_engine.dispose()

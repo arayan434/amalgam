@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,10 @@ _TERM_STATUS_OPTIONS: dict[str, str] = {
 }
 
 
+_SEARCH_DEBOUNCE_SECONDS: float = 0.25
+_MAX_GLOSSARY_JSON_BYTES: int = 10 * 1024 * 1024
+
+
 @dataclass
 class _GlossaryPageState:
     """Локальний стан фільтрів та масового вибору на сторінці глосарію."""
@@ -45,6 +50,9 @@ class _GlossaryPageState:
     search_query: str = ""
     status_filter: str = "all"
     selected_ids: set[int] = field(default_factory=set)
+    highlighted_term_id: int | None = None
+    has_scrolled_to_term: bool = False
+    search_timer: ui.timer | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +148,31 @@ def _render_term_form_inputs(
     )
 
 
+def _close_dialog(dialog: ui.dialog) -> None:
+    """Закриває модальний діалог та видаляє його з DOM NiceGUI."""
+    if not dialog.is_deleted:
+        dialog.close()
+        dialog.delete()
+
+
+def _bind_dialog_cleanup(dialog: ui.dialog) -> None:
+    """Гарантує видалення діалогу при закритті (Esc або клік зовні)."""
+    dialog.on("hide", lambda: dialog.delete() if not dialog.is_deleted else None)
+
+
+def _scroll_to_highlighted_term(term_id: int) -> None:
+    """Прокручує сторінку до підсвіченої картки терміна після монтування DOM."""
+    dom_id = f"glossary-term-{term_id}"
+    ui.timer(
+        0.15,
+        lambda target_id=dom_id: ui.run_javascript(
+            f"const el = document.getElementById({json.dumps(target_id)}); "
+            "if (el) { el.scrollIntoView({behavior: 'smooth', block: 'center'}); }"
+        ),
+        once=True,
+    )
+
+
 def _open_create_term_dialog(
     service: WorkspaceService,
     project_id: int,
@@ -147,13 +180,16 @@ def _open_create_term_dialog(
 ) -> None:
     """Відкриває модальний діалог додавання нового терміна глосарію."""
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
         ui.label("Додати термін до глосарію").classes("text-lg font-bold")
         orig_input = ui.input(label="Оригінальний термін *").classes("w-full")
         fields = _render_term_form_inputs()
 
-        def _submit() -> None:
+        async def _submit() -> None:
+            save_btn.disable()
             try:
-                service.create_glossary_term(
+                await asyncio.to_thread(
+                    service.create_glossary_term,
                     project_id,
                     original_term=str(orig_input.value or ""),
                     translated_term=str(fields.translated_input.value or ""),
@@ -165,13 +201,16 @@ def _open_create_term_dialog(
             except (AmalgamError, ValueError) as exc:
                 ui.notify(str(exc), type="negative")
                 return
-            dialog.close()
+            finally:
+                save_btn.enable()
+            _close_dialog(dialog)
             ui.notify("Термін додано до глосарію.", type="positive")
             on_saved()
 
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
-            ui.button("Скасувати", on_click=dialog.close).props("flat")
-            ui.button("Зберегти термін", icon="add", on_click=_submit).props("color=primary")
+            ui.button("Скасувати", on_click=lambda: _close_dialog(dialog)).props("flat")
+            save_btn = ui.button("Зберегти термін", icon="add").props("color=primary")
+        save_btn.on_click(_submit)
     dialog.open()
 
 
@@ -183,6 +222,7 @@ def _open_rescan_prompt_dialog(
 ) -> None:
     """Пропонує знайти зачеплені глави після зміни перекладу терміна."""
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-md p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
         ui.label("Переклад терміна змінено").classes("text-lg font-bold")
         ui.label(
             f"Термін «{updated_term.original_term}» тепер перекладається як "
@@ -193,9 +233,9 @@ def _open_rescan_prompt_dialog(
             "для точкової перередактури?"
         ).classes("text-sm text-[var(--amalgam-text-muted)]")
 
-        def _scan_now() -> None:
-            dialog.close()
-            _open_affected_chapters_dialog(
+        async def _scan_now() -> None:
+            _close_dialog(dialog)
+            await _open_affected_chapters_dialog(
                 service,
                 project_id,
                 updated_term,
@@ -203,7 +243,7 @@ def _open_rescan_prompt_dialog(
             )
 
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
-            ui.button("Пізніше", on_click=dialog.close).props("flat")
+            ui.button("Пізніше", on_click=lambda: _close_dialog(dialog)).props("flat")
             ui.button(
                 "Знайти зачеплені глави",
                 icon="manage_search",
@@ -220,6 +260,7 @@ def _open_edit_term_dialog(
 ) -> None:
     """Відкриває модальний діалог редагування наявного терміна глосарію."""
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
         ui.label("Редагувати термін").classes("text-lg font-bold")
         ui.label(f"Оригінал: {term.original_term}").classes(
             "text-sm font-medium text-[var(--amalgam-text-muted)]"
@@ -232,10 +273,12 @@ def _open_edit_term_dialog(
             notes=term.gender_or_notes,
         )
 
-        def _submit() -> None:
+        async def _submit() -> None:
             previous_translation = term.translated_term
+            save_btn.disable()
             try:
-                updated = service.update_glossary_term(
+                updated = await asyncio.to_thread(
+                    service.update_glossary_term,
                     term.id,
                     translated_term=str(fields.translated_input.value or ""),
                     aliases=_parse_aliases_csv(str(fields.aliases_input.value or "")),
@@ -246,7 +289,9 @@ def _open_edit_term_dialog(
             except (AmalgamError, ValueError) as exc:
                 ui.notify(str(exc), type="negative")
                 return
-            dialog.close()
+            finally:
+                save_btn.enable()
+            _close_dialog(dialog)
             on_saved()
             if updated.translated_term != previous_translation:
                 ui.notify("Переклад терміна оновлено.", type="positive")
@@ -255,8 +300,9 @@ def _open_edit_term_dialog(
             ui.notify("Термін оновлено.", type="positive")
 
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
-            ui.button("Скасувати", on_click=dialog.close).props("flat")
-            ui.button("Зберегти зміни", icon="edit", on_click=_submit).props("color=primary")
+            ui.button("Скасувати", on_click=lambda: _close_dialog(dialog)).props("flat")
+            save_btn = ui.button("Зберегти зміни", icon="edit").props("color=primary")
+        save_btn.on_click(_submit)
     dialog.open()
 
 
@@ -444,10 +490,10 @@ def _render_affected_dialog_footer(
                 icon="auto_fix_high",
                 on_click=_reedit_selected,
             ).props("color=primary")
-        ui.button("Закрити", on_click=dialog.close).props("flat")
+        ui.button("Закрити", on_click=lambda: _close_dialog(dialog)).props("flat")
 
 
-def _open_affected_chapters_dialog(
+async def _open_affected_chapters_dialog(
     service: WorkspaceService,
     project_id: int,
     term: GlossaryTermDTO,
@@ -456,7 +502,8 @@ def _open_affected_chapters_dialog(
 ) -> None:
     """Шукає зачеплені глави та відкриває діалог із посиланнями й точковою перередактурою."""
     try:
-        affected = service.find_affected_chapters(
+        affected = await asyncio.to_thread(
+            service.find_affected_chapters,
             project_id,
             term.id,
             previous_translation=previous_translation.strip() or None,
@@ -472,6 +519,7 @@ def _open_affected_chapters_dialog(
     )
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl p-5 gap-3"):
+        _bind_dialog_cleanup(dialog)
         ui.label(f"Зачеплені глави: {term.original_term} -> {term.translated_term}").classes(
             "text-lg font-bold"
         )
@@ -511,32 +559,35 @@ def _render_term_card_actions(
 ) -> None:
     """Рендерить кнопки дій у картці терміна глосарію."""
 
-    def _confirm_one() -> None:
-        try:
-            service.confirm_glossary_term(term.id)
-        except AmalgamError as exc:
-            ui.notify(str(exc), type="negative")
-            return
-        state.selected_ids.discard(term.id)
-        ui.notify(f"Термін «{term.original_term}» затверджено.", type="positive")
-        on_refresh()
-
     with ui.row().classes("w-full justify-end gap-2 pt-1 flex-wrap"):
         if term.status == GlossaryStatus.PENDING_REVIEW:
-            ui.button(
-                "Затвердити термін",
-                icon="check_circle",
-                on_click=_confirm_one,
-            ).props("dense color=positive")
+            confirm_btn = ui.button("Затвердити термін", icon="check_circle").props(
+                "dense color=positive"
+            )
+
+            async def _confirm_one(btn: ui.button = confirm_btn) -> None:
+                btn.disable()
+                try:
+                    await asyncio.to_thread(service.confirm_glossary_term, term.id)
+                except AmalgamError as exc:
+                    ui.notify(str(exc), type="negative")
+                    return
+                finally:
+                    btn.enable()
+                state.selected_ids.discard(term.id)
+                ui.notify(f"Термін «{term.original_term}» затверджено.", type="positive")
+                on_refresh()
+
+            confirm_btn.on_click(_confirm_one)
         ui.button(
             "Редагувати",
             icon="edit",
-            on_click=lambda: _open_edit_term_dialog(service, project_id, term, on_refresh),
+            on_click=lambda t=term: _open_edit_term_dialog(service, project_id, t, on_refresh),
         ).props("dense outline")
         ui.button(
             "Знайти зачеплені глави",
             icon="manage_search",
-            on_click=lambda: _open_affected_chapters_dialog(service, project_id, term),
+            on_click=lambda t=term: _open_affected_chapters_dialog(service, project_id, t),
         ).props("dense outline color=primary")
 
 
@@ -555,7 +606,14 @@ def _render_term_card(
         else:
             state.selected_ids.discard(term.id)
 
-    with ui.card().classes("amalgam-card w-full p-4 gap-2"):
+    card_classes = "amalgam-card w-full p-4 gap-2"
+    if state.highlighted_term_id == term.id:
+        card_classes += (
+            " ring-2 ring-[var(--amalgam-accent)] border-[var(--amalgam-accent)]"
+            " bg-[var(--amalgam-surface-alt)]"
+        )
+
+    with ui.card().classes(card_classes).props(f'id="glossary-term-{term.id}"'):
         with ui.row().classes("w-full items-start justify-between gap-3 flex-wrap"):
             with ui.row().classes("items-center gap-3 flex-1 min-w-[240px] flex-wrap"):
                 ui.checkbox(value=term.id in state.selected_ids, on_change=_toggle_checked)
@@ -587,32 +645,45 @@ def _render_term_card(
         _render_term_card_actions(service, project_id, term, state, on_refresh)
 
 
-def _handle_bulk_confirm(
+async def _handle_bulk_confirm(
     service: WorkspaceService,
     state: _GlossaryPageState,
+    confirm_btn: ui.button,
     on_refresh: Callable[[], Any],
 ) -> None:
-    """Масово затверджує вибрані терміни глосарію."""
+    """Масово затверджує вибрані терміни глосарію у фоновому потоці."""
     if not state.selected_ids:
         ui.notify("Оберіть хоча б один термін для затвердження.", type="warning")
         return
+    confirm_btn.disable()
     try:
-        confirmed = service.bulk_confirm_terms(list(state.selected_ids))
+        confirmed = await asyncio.to_thread(
+            service.bulk_confirm_terms, list(state.selected_ids)
+        )
     except AmalgamError as exc:
         ui.notify(str(exc), type="negative")
         return
+    finally:
+        confirm_btn.enable()
     state.selected_ids.clear()
     ui.notify(f"Затверджено термінів: {confirmed}.", type="positive")
     on_refresh()
 
 
-def _handle_export_json(service: WorkspaceService, project_id: int) -> None:
-    """Ініціює завантаження JSON-файлу глосарію проєкту."""
+async def _handle_export_json(
+    service: WorkspaceService,
+    project_id: int,
+    export_btn: ui.button,
+) -> None:
+    """Ініціює генерацію та завантаження JSON-файлу глосарію проєкту."""
+    export_btn.disable()
     try:
-        payload = service.export_glossary_json(project_id)
+        payload = await asyncio.to_thread(service.export_glossary_json, project_id)
     except AmalgamError as exc:
         ui.notify(str(exc), type="negative")
         return
+    finally:
+        export_btn.enable()
     ui.download(payload.encode("utf-8"), filename=f"glossary_project_{project_id}.json")
 
 
@@ -626,8 +697,10 @@ def _render_action_buttons(
 
     async def _import_json(e: events.UploadEventArguments) -> None:
         try:
+            if e.file.size() > _MAX_GLOSSARY_JSON_BYTES:
+                raise AmalgamError("JSON-файл глосарію перевищує ліміт 10 МБ.")
             text = await e.file.text()
-            imported = service.import_glossary_json(project_id, text)
+            imported = await asyncio.to_thread(service.import_glossary_json, project_id, text)
         except (AmalgamError, UnicodeDecodeError) as exc:
             ui.notify(f"Помилка імпорту JSON: {exc}", type="negative")
             return
@@ -643,21 +716,20 @@ def _render_action_buttons(
                 icon="add",
                 on_click=lambda: _open_create_term_dialog(service, project_id, on_refresh),
             ).props("color=primary")
-            ui.button(
-                "Затвердити обрані",
-                icon="check_circle",
-                on_click=lambda: _handle_bulk_confirm(service, state, on_refresh),
-            ).props("outline color=positive")
-            ui.button(
-                "Експорт JSON",
-                icon="download",
-                on_click=lambda: _handle_export_json(service, project_id),
-            ).props("outline")
+            bulk_btn = ui.button("Затвердити обрані", icon="check_circle").props(
+                "outline color=positive"
+            )
+            bulk_btn.on_click(
+                lambda: _handle_bulk_confirm(service, state, bulk_btn, on_refresh)
+            )
+            export_btn = ui.button("Експорт JSON", icon="download").props("outline")
+            export_btn.on_click(lambda: _handle_export_json(service, project_id, export_btn))
 
         upload_el = (
             ui.upload(
                 label="Імпорт JSON",
                 auto_upload=True,
+                max_file_size=_MAX_GLOSSARY_JSON_BYTES,
                 on_upload=_import_json,
             )
             .props('accept=".json,application/json" flat bordered')
@@ -675,7 +747,15 @@ def _render_action_bar(
 
     def _on_search_change(e: events.ValueChangeEventArguments) -> None:
         state.search_query = str(e.value or "")
-        on_refresh()
+        if state.search_timer is not None:
+            state.search_timer.cancel()
+            state.search_timer = None
+
+        def _fire_search() -> None:
+            state.search_timer = None
+            on_refresh()
+
+        state.search_timer = ui.timer(_SEARCH_DEBOUNCE_SECONDS, _fire_search, once=True)
 
     def _on_status_change(e: events.ValueChangeEventArguments) -> None:
         state.status_filter = str(e.value or "all")
@@ -722,9 +802,9 @@ def register_glossary_page(service: WorkspaceService) -> None:
     """Реєструє маршрут сторінки глосарію та точкової перередактури в NiceGUI."""
 
     @ui.page("/project/{project_id}/glossary")
-    def glossary_page(project_id: int) -> None:
+    async def glossary_page(project_id: int, term_id: int | None = None) -> None:
         try:
-            project = service.get_project_card(project_id)
+            project = await asyncio.to_thread(service.get_project_card, project_id)
         except AmalgamError as exc:
             _render_missing_project(str(exc))
             return
@@ -735,12 +815,13 @@ def register_glossary_page(service: WorkspaceService) -> None:
             project_id=project_id,
             project_title=project.title,
         )
-        state = _GlossaryPageState()
+        state = _GlossaryPageState(highlighted_term_id=term_id)
 
         @ui.refreshable
-        def terms_list() -> None:
+        async def terms_list() -> None:
             try:
-                terms = service.list_glossary_terms(
+                terms = await asyncio.to_thread(
+                    service.list_glossary_terms,
                     project_id,
                     search=state.search_query,
                     status=_parse_status_filter(state.status_filter),
@@ -766,6 +847,14 @@ def register_glossary_page(service: WorkspaceService) -> None:
                 for term in terms:
                     _render_term_card(service, project_id, term, state, terms_list.refresh)
 
+            if (
+                state.highlighted_term_id is not None
+                and not state.has_scrolled_to_term
+                and any(t.id == state.highlighted_term_id for t in terms)
+            ):
+                state.has_scrolled_to_term = True
+                _scroll_to_highlighted_term(state.highlighted_term_id)
+
         with ui.column().classes("w-full max-w-6xl mx-auto gap-4 pb-8"):
             _render_action_bar(service, project_id, state, terms_list.refresh)
-            terms_list()
+            await terms_list()

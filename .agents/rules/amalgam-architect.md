@@ -8,8 +8,8 @@
 ## 1. Затверджений технологічний стек (Anti-Slopsquatting Whitelist)
 Використовуй **виключно** ці бібліотеки (додавання нових — тільки після явного узгодження та перевірки в PyPI):
 * **Мова:** Python 3.11+
-* **UI та фон:** `nicegui`, `apscheduler`, `pystray`, `pillow`
-* **БД та валідація:** `sqlmodel`, `pydantic-settings`
+* **UI та фон:** `nicegui`, `pywebview`, `apscheduler`, `pystray`, `pillow`
+* **БД та валідація:** `sqlmodel`, `pydantic-settings`, `pyyaml`
 * **LLM-шлюз:** `litellm` (синхронні/стрімінгові виклики), `httpx` / офіційні SDK (асинхронні Batch API)
 * **Файли, парсинг, пошук, diff:** `ebooklib`, `defusedxml`, `lxml`, `beautifulsoup4`, `pyahocorasick`, стандартний `difflib`
 * **Якість та тести:** `pytest`, `ruff`
