@@ -1336,6 +1336,7 @@ class WorkspaceService:
             ("Anthropic Claude", "ANTHROPIC_API_KEY", self._settings.anthropic_api_key),
             ("OpenAI", "OPENAI_API_KEY", self._settings.openai_api_key),
             ("OpenRouter", "OPENROUTER_API_KEY", self._settings.openrouter_api_key),
+            ("NVIDIA NIM", "NVIDIA_NIM_API_KEY", self._settings.nvidia_nim_api_key),
         )
         statuses = [
             ApiKeyStatusDTO(

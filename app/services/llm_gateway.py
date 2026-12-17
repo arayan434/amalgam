@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.utils
 import importlib
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ from typing import Any
 from sqlalchemy import Engine, func
 from sqlmodel import col, select
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, normalize_litellm_model_name
 from app.core.exceptions import (
     CircuitBreakerError,
     LLMProviderError,
@@ -66,6 +68,7 @@ _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
     re.compile(r"sk-[0-9A-Za-z_-]{10,}"),
+    re.compile(r"nvapi-[0-9A-Za-z_-]{10,}"),
     re.compile(r"(?i)(api[_-]?key|token|authorization)\s*[=:]\s*\S+"),
 )
 
@@ -280,6 +283,80 @@ def _is_non_retryable_error(exc: Exception) -> bool:
     )
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Визначає помилку обмеження частоти запитів (HTTP 429 / RateLimitError)."""
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    return "ratelimit" in type(exc).__name__.lower()
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    """Зчитує затримку з Retry-After (секунди або HTTP-date) або X-RateLimit-Reset."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+
+    raw_retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    if raw_retry_after is not None:
+        cleaned = str(raw_retry_after).strip()
+        try:
+            parsed = float(cleaned)
+            if parsed > 0:
+                return min(60.0, max(1.0, parsed))
+        except ValueError:
+            try:
+                retry_dt = email.utils.parsedate_to_datetime(cleaned)
+                if retry_dt.tzinfo is None:
+                    retry_dt = retry_dt.replace(tzinfo=UTC)
+                delta = (retry_dt - datetime.now(UTC)).total_seconds()
+                if delta > 0:
+                    return min(60.0, max(1.0, delta))
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    raw_reset = headers.get("x-ratelimit-reset") or headers.get("X-RateLimit-Reset")
+    if raw_reset is not None:
+        try:
+            reset_val = float(str(raw_reset).strip())
+        except ValueError:
+            return None
+        now_ts = time.time()
+        delta = (reset_val - now_ts) if reset_val > 1_000_000_000 else reset_val
+        if delta > 0:
+            return min(60.0, max(1.0, delta))
+    return None
+
+
+def _extract_rate_limit_headers_summary(exc: Exception) -> str:
+    """Формує короткий рядок діагностичних rate-limit заголовків для логу."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return ""
+    parts: list[str] = []
+    for name in (
+        "retry-after",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    ):
+        value = headers.get(name) or headers.get(name.title())
+        if value is not None and str(value).strip():
+            parts.append(f"{name}={str(value).strip()}")
+    return ", ".join(parts)
+
+
+def _compute_retry_backoff_seconds(exc: Exception, attempt: int) -> float:
+    """Обчислює затримку перед повтором із урахуванням HTTP 429 та Retry-After."""
+    if _is_rate_limit_error(exc):
+        retry_after = _extract_retry_after_seconds(exc)
+        if retry_after is not None:
+            return retry_after + random.uniform(0.1, 0.8)  # noqa: S311
+        return min(30.0, 4.0 * (2.0 ** (attempt - 1))) + random.uniform(0.0, 1.0)  # noqa: S311
+    return (2.0 ** (attempt - 1)) + random.uniform(0.0, 0.5)  # noqa: S311
+
+
 class LLMGateway:
     """Тонкий шлюз до LLM із контролем витрат, Safety Refusal Halt та Circuit Breaker."""
 
@@ -297,6 +374,7 @@ class LLMGateway:
         self._sleep_fn = sleep_fn
         self._lock = threading.Lock()
         self._consecutive_failures: dict[int, int] = {}
+        self._provider_last_request_at: dict[str, float] = {}
 
     @staticmethod
     def estimate_cost_usd(
@@ -372,13 +450,16 @@ class LLMGateway:
         self._ensure_circuit_breaker_open(project_id, chapter_id=chapter_id)
 
         api_key, api_base = self._settings.resolve_provider_credentials(model)
+        request_model = normalize_litellm_model_name(model)
         resolved_max_tokens = max_tokens or self._settings.llm_default_max_tokens
         kwargs: dict[str, Any] = {
-            "model": model,
+            "model": request_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": resolved_max_tokens,
             "timeout": self._settings.llm_timeout_seconds,
+            "num_retries": 0,
+            "max_retries": 0,
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
@@ -544,6 +625,24 @@ class LLMGateway:
                 ),
             )
 
+    def _pace_provider_request(self, model: str) -> None:
+        """Забезпечує мінімальний інтервал між запитами до провайдерів із жорстким rate limit."""
+        min_interval = self._settings.resolve_provider_min_interval_seconds(model)
+        if min_interval <= 0.0:
+            return
+        provider_key = normalize_litellm_model_name(model).split("/", 1)[0].lower()
+        wait_seconds = 0.0
+        with self._lock:
+            now = time.monotonic()
+            last_at = self._provider_last_request_at.get(provider_key)
+            if last_at is not None:
+                elapsed = now - last_at
+                if elapsed < min_interval:
+                    wait_seconds = min_interval - elapsed
+            self._provider_last_request_at[provider_key] = now + wait_seconds
+        if wait_seconds > 0.0:
+            self._sleep_fn(wait_seconds)
+
     def _invoke_with_retries(
         self,
         *,
@@ -559,6 +658,7 @@ class LLMGateway:
         last_error: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
+            self._pace_provider_request(model)
             try:
                 return completion_fn(**kwargs)
             except (SafetyRefusalError, CircuitBreakerError):
@@ -574,18 +674,23 @@ class LLMGateway:
                     )
 
                 safe_exc = _redact_sensitive_text(str(exc), secret_value)[:400]
+                rate_headers = (
+                    _extract_rate_limit_headers_summary(exc) if _is_rate_limit_error(exc) else ""
+                )
+                header_suffix = f" [{rate_headers}]" if rate_headers else ""
                 logger.warning(
-                    "Збій виклику LLM (спроба %d/%d, project_id=%d): %s — %s",
+                    "Збій виклику LLM (спроба %d/%d, project_id=%d): %s — %s%s",
                     attempt,
                     max_attempts,
                     project_id,
                     type(exc).__name__,
                     safe_exc,
+                    header_suffix,
                 )
                 if _is_non_retryable_error(exc):
                     break
                 if attempt < max_attempts:
-                    backoff = (2.0 ** (attempt - 1)) + random.uniform(0.0, 0.5)  # noqa: S311
+                    backoff = _compute_retry_backoff_seconds(exc, attempt)
                     self._sleep_fn(backoff)
 
         assert last_error is not None

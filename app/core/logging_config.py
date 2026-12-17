@@ -21,6 +21,7 @@ DEFAULT_LOG_TAIL_BYTES: int = 262_144
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z_-]{8,}"), "[REDACTED]"),
     (re.compile(r"sk-[0-9A-Za-z_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"nvapi-[0-9A-Za-z_-]{8,}"), "[REDACTED]"),
     (re.compile(r"(?i)(Bearer\s+)\S+"), r"\1[REDACTED]"),
     (
         re.compile(
@@ -58,6 +59,7 @@ def collect_configured_secrets(settings: Settings) -> tuple[str, ...]:
         settings.anthropic_api_key,
         settings.openai_api_key,
         settings.openrouter_api_key,
+        settings.nvidia_nim_api_key,
     ):
         if candidate is None:
             continue

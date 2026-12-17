@@ -12,6 +12,7 @@ from app.core.exceptions import PathSecurityError
 
 DEFAULT_BASE_DIR: Path = Path(__file__).resolve().parents[2]
 MAX_UPLOAD_SIZE_BYTES: int = 50 * 1024 * 1024  # 50 МБ
+DEFAULT_NVIDIA_NIM_API_BASE: str = "https://integrate.api.nvidia.com/v1"
 
 
 def safe_resolve_path(
@@ -66,6 +67,8 @@ def _detect_provider_from_model(model: str) -> str:
             return "openai"
         if prefix == "openrouter":
             return "openrouter"
+        if prefix in {"nvidia_nim", "nvidia"}:
+            return "nvidia_nim"
 
     if lowered.startswith(("gemini", "models/gemini")):
         return "gemini"
@@ -74,6 +77,14 @@ def _detect_provider_from_model(model: str) -> str:
     if lowered.startswith(("gpt-", "o1", "o3", "o4", "chatgpt")):
         return "openai"
     return "unknown"
+
+
+def normalize_litellm_model_name(model: str) -> str:
+    """Нормалізує назву моделі до формату провайдера LiteLLM (напр. nvidia/* -> nvidia_nim/*)."""
+    cleaned = model.strip()
+    if cleaned.lower().startswith("nvidia/"):
+        return f"nvidia_nim/{cleaned}"
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -103,6 +114,8 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = Field(default=None)
     openai_api_key: SecretStr | None = Field(default=None)
     openrouter_api_key: SecretStr | None = Field(default=None)
+    nvidia_nim_api_key: SecretStr | None = Field(default=None)
+    nvidia_nim_api_base: str = Field(default=DEFAULT_NVIDIA_NIM_API_BASE)
 
     # Обмеження безпеки, БД та ресурсів
     max_upload_size_bytes: int = Field(default=MAX_UPLOAD_SIZE_BYTES, gt=0)
@@ -113,6 +126,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_max_retries: int = Field(default=3, ge=0, le=10)
     llm_default_max_tokens: int = Field(default=8192, ge=1)
+    nvidia_nim_min_request_interval_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
     circuit_breaker_max_consecutive_failures: int = Field(default=3, ge=1)
     circuit_breaker_output_ratio_limit: float = Field(default=2.5, gt=1.0)
     circuit_breaker_max_ngram_repeats: int = Field(default=6, ge=2)
@@ -180,7 +194,16 @@ class Settings(BaseSettings):
             return _read_secret(self.openai_api_key), None
         if provider == "openrouter":
             return _read_secret(self.openrouter_api_key), None
+        if provider == "nvidia_nim":
+            api_base = self.nvidia_nim_api_base.strip() or DEFAULT_NVIDIA_NIM_API_BASE
+            return _read_secret(self.nvidia_nim_api_key), api_base
         return None, None
+
+    def resolve_provider_min_interval_seconds(self, model: str) -> float:
+        """Повертає мінімальний інтервал (throttling) між запитами для провайдера моделі."""
+        if _detect_provider_from_model(model) == "nvidia_nim":
+            return max(0.0, float(self.nvidia_nim_min_request_interval_seconds))
+        return 0.0
 
     def ensure_directories(self) -> None:
         """Створює робочі директорії даних, якщо вони ще не існують."""

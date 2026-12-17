@@ -82,6 +82,7 @@ def test_gemini_pagination_header_auth_and_filtering(tmp_data_dir: Path) -> None
         openai_api_key=None,
         anthropic_api_key=None,
         openrouter_api_key=None,
+        nvidia_nim_api_key=None,
     )
     service = ModelCatalogService(
         settings=settings,
@@ -151,6 +152,7 @@ def test_openai_anthropic_openrouter_and_partial_failure_redaction(
         openai_api_key=SecretStr("sk-openai-test-9999999"),
         anthropic_api_key=SecretStr("sk-ant-secret-key-12345"),
         openrouter_api_key=SecretStr("sk-or-test-12345"),
+        nvidia_nim_api_key=None,
     )
     service = ModelCatalogService(
         settings=settings,
@@ -201,3 +203,43 @@ def test_build_model_select_options_preserves_custom_and_current_values() -> Non
     )
     assert options["custom/my-local-model"] == "custom/my-local-model (поточна)"
     assert len(options) == 2
+
+
+def test_nvidia_nim_catalog_fetches_filters_and_pins_nemotron(tmp_data_dir: Path) -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "integrate.api.nvidia.com"
+        assert request.url.path == "/v1/models"
+        assert request.headers.get("authorization") == "Bearer nvapi-mock-secret-token-12345"
+        return _json_response(
+            {
+                "data": [
+                    {"id": "meta/llama-3.3-70b-instruct"},
+                    {"id": "nvidia/nv-embedqa-e5-v5"},
+                    {"id": "nvidia/llama-3.2-nv-rerankqa-1b-v2"},
+                ]
+            }
+        )
+
+    settings = Settings(
+        data_dir=tmp_data_dir,
+        gemini_api_key=None,
+        openai_api_key=None,
+        anthropic_api_key=None,
+        openrouter_api_key=None,
+        nvidia_nim_api_key=SecretStr("nvapi-mock-secret-token-12345"),
+    )
+    service = ModelCatalogService(
+        settings=settings,
+        transport=httpx.MockTransport(_handler),
+    )
+
+    result = service.list_available_models()
+    model_ids = [m.id for m in result.models]
+    assert model_ids == [
+        "nvidia_nim/meta/llama-3.3-70b-instruct",
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+    ]
+    status_by_provider = {s.provider: s for s in result.statuses}
+    assert status_by_provider["nvidia_nim"].configured is True
+    assert status_by_provider["nvidia_nim"].ok is True
+    assert status_by_provider["nvidia_nim"].model_count == 2

@@ -395,6 +395,7 @@ def test_workspace_api_key_statuses_and_usage_summary(tmp_data_dir: Path) -> Non
         gemini_api_key=SecretStr(test_api_key),
         anthropic_api_key=None,
         openai_api_key=SecretStr(""),
+        nvidia_nim_api_key=SecretStr("nvapi-test-status-key-9999"),
     )
     project = service.create_project(title="Usage Test", language_preset_id=preset_id)
 
@@ -403,6 +404,7 @@ def test_workspace_api_key_statuses_and_usage_summary(tmp_data_dir: Path) -> Non
     assert status_map["GEMINI_API_KEY"].is_configured is True
     assert status_map["ANTHROPIC_API_KEY"].is_configured is False
     assert status_map["OPENAI_API_KEY"].is_configured is False
+    assert status_map["NVIDIA_NIM_API_KEY"].is_configured is True
     assert "OLLAMA_BASE_URL" not in status_map
     assert test_api_key not in repr(statuses)
 
@@ -842,6 +844,7 @@ def test_workspace_list_available_models_delegates_to_catalog(tmp_data_dir: Path
         openai_api_key=None,
         anthropic_api_key=None,
         openrouter_api_key=None,
+        nvidia_nim_api_key=None,
     )
 
     def _handler(request: httpx.Request) -> httpx.Response:

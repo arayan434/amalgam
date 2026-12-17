@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ from app.ui.theme import (
     clear_pinned_project_if_matches,
     get_pinned_project,
     render_empty_state,
+    safe_notify,
 )
 
 _EVENT_LEVEL_OPTIONS: dict[str, str] = {
@@ -222,7 +224,7 @@ async def _handle_deep_audit_click(
         fixed_project_id if fixed_project_id is not None else state.selected_audit_project_id
     )
     if target_project_id is None:
-        ui.notify("Оберіть проєкт для запуску глибокого аудиту.", type="warning")
+        safe_notify(audit_btn, "Оберіть проєкт для запуску глибокого аудиту.", type="warning")
         return
 
     audit_btn.disable()
@@ -233,14 +235,19 @@ async def _handle_deep_audit_click(
             use_llm=state.use_llm_audit,
         )
     except AmalgamError as exc:
-        ui.notify(str(exc), type="negative")
+        safe_notify(audit_btn, str(exc), type="negative")
         return
     finally:
-        audit_btn.enable()
+        with contextlib.suppress(RuntimeError):
+            audit_btn.enable()
 
     state.audit_report = report
-    refresh_audit()
-    ui.notify(
+    try:
+        refresh_audit()
+    except RuntimeError:
+        return
+    safe_notify(
+        audit_btn,
         f"Глибокий аудит завершено (знахідок: {len(report.findings)}).",
         type="positive",
     )

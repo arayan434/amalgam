@@ -293,6 +293,7 @@ def test_llm_gateway_forwards_credentials_and_api_base(tmp_data_dir: Path) -> No
         update={
             "gemini_api_key": SecretStr("AIzaSecretTestKey123456"),
             "openrouter_api_key": SecretStr("sk-or-secret-test-999"),
+            "nvidia_nim_api_key": SecretStr("nvapi-secret-test-1234567890"),
         }
     )
     captured_calls: list[dict[str, Any]] = []
@@ -322,11 +323,125 @@ def test_llm_gateway_forwards_credentials_and_api_base(tmp_data_dir: Path) -> No
             model="openrouter/google/gemini-2.5-flash",
             messages=[{"role": "user", "content": "test"}],
         )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
 
         assert captured_calls[0]["api_key"] == "AIzaSecretTestKey123456"
         assert "api_base" not in captured_calls[0]
         assert captured_calls[1]["api_key"] == "sk-or-secret-test-999"
         assert "api_base" not in captured_calls[1]
+        assert captured_calls[2]["model"] == "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+        assert captured_calls[2]["api_key"] == "nvapi-secret-test-1234567890"
+        assert captured_calls[2]["api_base"] == "https://integrate.api.nvidia.com/v1"
+        assert captured_calls[3]["model"] == "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+        assert captured_calls[3]["api_key"] == "nvapi-secret-test-1234567890"
+        assert captured_calls[3]["api_base"] == "https://integrate.api.nvidia.com/v1"
+        assert captured_calls[3]["num_retries"] == 0
+        assert captured_calls[3]["max_retries"] == 0
+    finally:
+        engine.dispose()
+
+
+def test_rate_limit_429_uses_extended_backoff_and_respects_retry_after(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={
+            "llm_max_retries": 3,
+            "nvidia_nim_min_request_interval_seconds": 0.0,
+        }
+    )
+
+    class RateLimitError(Exception):
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            super().__init__("Error code: 429")
+            self.status_code = 429
+            self.response = (
+                type("_Resp", (), {"headers": headers})() if headers is not None else None
+            )
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _flaky_429(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RateLimitError({"Retry-After": "12"})
+        if attempts == 2:
+            raise RateLimitError({"X-RateLimit-Reset": "15"})
+        if attempts == 3:
+            raise RateLimitError()
+        return _make_mock_response()
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=_flaky_429,
+            sleep_fn=sleeps.append,
+        )
+        result = gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "test"}],
+        )
+        assert result.content == "<translation>Привіт, світе!</translation>"
+        assert attempts == 4
+        assert len(sleeps) == 3
+        assert 12.0 <= sleeps[0] <= 13.0
+        assert 15.0 <= sleeps[1] <= 16.0
+        assert 16.0 <= sleeps[2] <= 17.0
+    finally:
+        engine.dispose()
+
+
+def test_nvidia_nim_proactive_pacing_waits_between_consecutive_requests(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(
+        update={"nvidia_nim_min_request_interval_seconds": 3.0}
+    )
+    sleeps: list[float] = []
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=configured,
+            completion_fn=lambda **_kwargs: _make_mock_response(),
+            sleep_fn=sleeps.append,
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "first"}],
+        )
+        gateway.complete(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            stage="stage2",
+            model="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[{"role": "user", "content": "second"}],
+        )
+        assert len(sleeps) == 1
+        assert 2.5 <= sleeps[0] <= 3.1
     finally:
         engine.dispose()
 

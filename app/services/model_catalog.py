@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
-from app.core.config import Settings, get_settings
+from app.core.config import DEFAULT_NVIDIA_NIM_API_BASE, Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +41,38 @@ _NON_TEXT_GEMINI_KEYWORDS: tuple[str, ...] = (
     "embedding",
     "-live",
 )
+_NON_CHAT_NVIDIA_KEYWORDS: tuple[str, ...] = (
+    "embed",
+    "rerank",
+    "whisper",
+    "tts",
+    "stable-diffusion",
+    "flux",
+    "sdxl",
+    "diffusion",
+    "parakeet",
+    "canary",
+    "riva",
+    "bionemo",
+    "cosmos",
+    "nvclip",
+    "deplot",
+    "paligemma",
+)
+_PINNED_NVIDIA_NIM_MODELS: tuple[tuple[str, str], ...] = (
+    ("nvidia/nemotron-3-ultra-550b-a55b", "NVIDIA Nemotron 3 Ultra 550B"),
+)
 _PROVIDER_LABELS: dict[str, str] = {
     "gemini": "Gemini",
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "openrouter": "OpenRouter",
+    "nvidia_nim": "NVIDIA NIM",
 }
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
     re.compile(r"sk-[0-9A-Za-z_-]{10,}"),
+    re.compile(r"nvapi-[0-9A-Za-z_-]{10,}"),
     re.compile(r"(?i)(api[_-]?key|x-goog-api-key|authorization)\s*[=:]\s*\S+"),
 )
 _MAX_GEMINI_PAGES: int = 5
@@ -226,6 +249,11 @@ class ModelCatalogService:
                 "openrouter",
                 _read_secret_value(self._settings.openrouter_api_key),
                 self._fetch_openrouter,
+            ),
+            (
+                "nvidia_nim",
+                _read_secret_value(self._settings.nvidia_nim_api_key),
+                self._fetch_nvidia_nim,
             ),
         ]
 
@@ -418,3 +446,45 @@ class ModelCatalogService:
                 )
             )
         return models
+
+    def _fetch_nvidia_nim(self, api_key: str) -> list[AvailableModelDTO]:
+        base_url = (self._settings.nvidia_nim_api_base or DEFAULT_NVIDIA_NIM_API_BASE).rstrip("/")
+        with self._build_client() as client:
+            response = client.get(
+                f"{base_url}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+        if not response.is_success:
+            raise ValueError(_extract_http_error_detail(response, api_key))
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Некоректний формат відповіді NVIDIA NIM Models API.")
+
+        models_by_id: dict[str, AvailableModelDTO] = {}
+        for raw_item in payload.get("data") or []:
+            if not isinstance(raw_item, dict):
+                continue
+            raw_id = str(raw_item.get("id") or "").strip()
+            if not raw_id:
+                continue
+            lowered = raw_id.lower()
+            if any(keyword in lowered for keyword in _NON_CHAT_NVIDIA_KEYWORDS):
+                continue
+            full_id = f"nvidia_nim/{raw_id}"
+            models_by_id[full_id] = AvailableModelDTO(
+                id=full_id,
+                display_name=raw_id,
+                provider="nvidia_nim",
+            )
+
+        for pinned_raw_id, pinned_label in _PINNED_NVIDIA_NIM_MODELS:
+            pinned_id = f"nvidia_nim/{pinned_raw_id}"
+            models_by_id.setdefault(
+                pinned_id,
+                AvailableModelDTO(
+                    id=pinned_id,
+                    display_name=pinned_label,
+                    provider="nvidia_nim",
+                ),
+            )
+        return list(models_by_id.values())
