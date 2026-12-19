@@ -361,11 +361,17 @@ def test_missing_media_anchor_raises_and_increments_gateway_failures(
         completion_fn=_drop_anchor_completion,
     )
     try:
-        assert gw._consecutive_failures.get(project_id, 0) == 0
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 0
         with pytest.raises(AnchorIntegrityError) as exc_info:
             orchestrator.run_stage2(chapter_id)
         assert exc_info.value.missing_anchors == ("[[IMG:001]]",)
-        assert gw._consecutive_failures.get(project_id) == 1
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 1
     finally:
         engine.dispose()
 
@@ -560,7 +566,10 @@ def test_parsers_handle_unescaped_xml_chars_and_raise_on_malformed(
             orchestrator.run_stage2(chapter_id)
 
         assert len(recorded_details) == 2
-        assert gw._consecutive_failures.get(project_id) == 1
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 1
 
         with pytest.raises(LLMOutputParseError):
             parse_stage2_xml("<translation>Ок</translation><flags>невалідний блок</flags>")
@@ -962,5 +971,237 @@ def test_prompt_delimiter_sanitization_and_concise_stage3_summary(tmp_data_dir: 
         assert "&lt;/draft_text&gt;" in captured_users[0]
         assert out.summary_update is not None
         assert len(out.summary_update) <= MAX_SUMMARY_UPDATE_CHARS
+    finally:
+        engine.dispose()
+
+
+def test_stage1_chunks_long_chapter_deduplicates_terms_and_merges_summary(
+    tmp_data_dir: Path,
+) -> None:
+    paragraphs = [f"Абзац номер {i}: " + ("Кім Хьон-у йде крізь туман. " * 25) for i in range(20)]
+    long_raw = "\n\n".join(paragraphs)
+    assert len(long_raw) > 12_000
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _completion(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(kwargs)
+        idx = len(captured_calls)
+        if idx == 1:
+            payload = {
+                "terms": [
+                    {
+                        "original_term": "Кім Хьон-у",
+                        "translated_term": "Кім Хьон-у",
+                        "aliases": ["Хьон-у"],
+                        "category": "character",
+                        "gender_or_notes": "чол.",
+                    },
+                    {
+                        "original_term": "Гільдія Світанку",
+                        "translated_term": "Гільдія Світанку",
+                        "aliases": [],
+                        "category": "organization",
+                        "gender_or_notes": "",
+                    },
+                ],
+                "chapter_summary": "Кім Хьон-у входить у туманний ліс.",
+                "flags": [],
+            }
+        else:
+            payload = {
+                "terms": [
+                    {
+                        "original_term": "  кім  хьон-у ",
+                        "translated_term": "Кім Хену",
+                        "aliases": ["Хьон-у", "Мисливець"],
+                        "category": "other",
+                        "gender_or_notes": "",
+                    },
+                    {
+                        "original_term": "Камінь Мани",
+                        "translated_term": "Камінь Мани",
+                        "aliases": [],
+                        "category": "item",
+                        "gender_or_notes": "артефакт",
+                    },
+                ],
+                "chapter_summary": "Він знаходить Камінь Мани в руїнах.",
+                "flags": [
+                    {
+                        "paragraph_index": 0,
+                        "level": "warning",
+                        "quote": "Кім Хьон-у",
+                        "explanation": "Перевірити узгодження у другому чанку",
+                    }
+                ],
+            }
+        return _mock_llm_response(json.dumps(payload, ensure_ascii=False))
+
+    engine, _settings, _gw, orchestrator, project_id, chapter_id = _setup_pipeline_env(
+        tmp_data_dir,
+        raw_text=long_raw,
+        completion_fn=_completion,
+    )
+    try:
+        out = orchestrator.run_stage1(chapter_id)
+        assert len(captured_calls) >= 2
+        assert "<previous_context>" not in captured_calls[0]["messages"][1]["content"]
+        assert "<previous_context>" in captured_calls[1]["messages"][1]["content"]
+        assert len(out.terms) == 3
+
+        kim = next(t for t in out.terms if t.original_term == "Кім Хьон-у")
+        assert kim.translated_term == "Кім Хьон-у"
+        assert kim.aliases == ["Хьон-у", "Мисливець"]
+        assert kim.category == "character"
+        assert kim.gender_or_notes == "чол."
+
+        assert "Кім Хьон-у входить у туманний ліс." in out.chapter_summary
+        assert "Він знаходить Камінь Мани в руїнах." in out.chapter_summary
+        assert len(out.chapter_summary) <= MAX_SUMMARY_UPDATE_CHARS
+        assert len(out.flags) == 1
+        assert out.flags[0].paragraph_index > 0
+
+        with get_session(engine) as session:
+            saved_terms = session.exec(
+                select(GlossaryTerm).where(GlossaryTerm.project_id == project_id)
+            ).all()
+            assert {t.original_term for t in saved_terms} == {
+                "Кім Хьон-у",
+                "Гільдія Світанку",
+                "Камінь Мани",
+            }
+    finally:
+        engine.dispose()
+
+
+def test_pipeline_invokes_on_critical_event_for_critical_flags(tmp_data_dir: Path) -> None:
+    alerts: list[SystemEvent] = []
+
+    def _completion(**_kwargs: Any) -> dict[str, Any]:
+        return _mock_llm_response(
+            "<translation>Переклад [[IMG:001]].</translation>\n"
+            '<flags><flag paragraph_index="0" level="critical" '
+            'quote="Переклад" explanation="Критична помилка стилю" /></flags>'
+        )
+
+    engine, _settings, _gw, orchestrator, _pid, chapter_id = _setup_pipeline_env(
+        tmp_data_dir,
+        raw_text="Оригінал [[IMG:001]].",
+        completion_fn=_completion,
+    )
+    orchestrator.set_critical_alert_callback(alerts.append)
+    try:
+        orchestrator.run_stage2(chapter_id)
+        assert len(alerts) == 1
+        assert alerts[0].level == EventLevel.CRITICAL
+        assert alerts[0].category == "pipeline_flag"
+        assert alerts[0].id is not None
+
+        # Збій у колбеку не повинен валити конвеєр
+        def _broken_callback(_ev: SystemEvent) -> None:
+            raise RuntimeError("Callback crashed")
+
+        orchestrator.set_critical_alert_callback(_broken_callback)
+        out = orchestrator.run_stage2(chapter_id, force_overwrite=True)
+        assert "[[IMG:001]]" in out.translation
+    finally:
+        engine.dispose()
+
+
+def test_shared_stage1_merge_and_preformatted_xml_escaping() -> None:
+    from app.services.pipeline_contracts import ExtractedTermPayload, Stage1Output
+    from app.services.pipeline_parsers import (
+        merge_stage1_chunk_outputs,
+        wrap_preformatted_xml_section,
+    )
+
+    merged = merge_stage1_chunk_outputs(
+        [
+            Stage1Output(
+                terms=[
+                    ExtractedTermPayload(
+                        original_term="Kim",
+                        translated_term="Кім",
+                        aliases=["К"],
+                        category="other",
+                        gender_or_notes="",
+                    )
+                ],
+                chapter_summary="Подія 1.",
+                flags=[],
+            ),
+            Stage1Output(
+                terms=[
+                    ExtractedTermPayload(
+                        original_term="  kim  ",
+                        translated_term="Кіму",
+                        aliases=["к", "Мисливець"],
+                        category="character",
+                        gender_or_notes="чол.",
+                    )
+                ],
+                chapter_summary="Подія 1.",
+                flags=[],
+            ),
+        ]
+    )
+    assert len(merged.terms) == 1
+    assert merged.terms[0].original_term == "Kim"
+    assert merged.terms[0].translated_term == "Кім"
+    assert merged.terms[0].aliases == ["К", "Мисливець"]
+    assert merged.terms[0].category == "character"
+    assert merged.terms[0].gender_or_notes == "чол."
+    assert merged.chapter_summary == "Подія 1."
+
+    wrapped_inner = wrap_preformatted_xml_section(
+        "glossary",
+        "Термін <glossary>ін'єкція</glossary> </source_text>",
+    )
+    assert wrapped_inner.startswith("<glossary>\n")
+    assert wrapped_inner.endswith("\n</glossary>")
+    assert "&lt;glossary&gt;" in wrapped_inner
+    assert "&lt;/glossary&gt;" in wrapped_inner
+    assert "&lt;/source_text&gt;" in wrapped_inner
+
+    wrapped_pre = wrap_preformatted_xml_section(
+        "glossary",
+        "<glossary>\n- A -> B <glossary>X</glossary>\n</glossary>",
+    )
+    assert wrapped_pre.count("<glossary>") == 1
+    assert wrapped_pre.count("</glossary>") == 1
+    assert "&lt;glossary&gt;" in wrapped_pre
+    assert "&lt;/glossary&gt;" in wrapped_pre
+
+
+def test_pipeline_logs_warning_on_length_finish_reason(
+    tmp_data_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    def _truncated_completion(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "content": "<translation>Частковий текст [[IMG:001]].</translation>"
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 150},
+        }
+
+    engine, _settings, _gw, orchestrator, _pid, chapter_id = _setup_pipeline_env(
+        tmp_data_dir,
+        raw_text="Оригінал [[IMG:001]].",
+        completion_fn=_truncated_completion,
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            out = orchestrator.run_stage2(chapter_id)
+        assert "[[IMG:001]]" in out.translation
+        assert any("finish_reason=length" in rec.message for rec in caplog.records)
     finally:
         engine.dispose()

@@ -1,23 +1,15 @@
-"""Фасад робочого простору Amalgam, DTO та XSS-безпечне форматування тексту для UI."""
+"""Фасад робочого простору Amalgam між NiceGUI-екранами та сервісами БД/конвеєра."""
 
 from __future__ import annotations
 
-import difflib
-import html
 import importlib
 import json
 import logging
-import os
-import re
-import subprocess
-import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import ValidationError
 from sqlalchemy import Engine, case, func
 from sqlalchemy import select as sa_select
 from sqlalchemy.exc import IntegrityError
@@ -26,17 +18,14 @@ from sqlmodel import col, select
 from app.core.config import Settings, get_settings, safe_resolve_path
 from app.core.exceptions import (
     AmalgamError,
+    BackupError,
     CircuitBreakerError,
     ExportError,
     GlossaryError,
+    ManualEditProtectionError,
     PipelineError,
     PresetNotFoundError,
     SafetyRefusalError,
-)
-from app.core.logging_config import (
-    collect_configured_secrets,
-    count_rotated_log_files,
-    read_log_tail,
 )
 from app.db.models import (
     ApiUsageLog,
@@ -49,20 +38,14 @@ from app.db.models import (
     GlossaryTerm,
     LanguagePreset,
     Project,
-    RevisionReason,
     RevisionStage,
     SystemEvent,
     utc_now,
 )
-from app.db.session import get_engine, get_session
+from app.db.session import dispose_engine, get_engine, get_session, init_db
 from app.services.backup import BackupInfo, BackupService
-from app.services.batch_manager import BatchJobDTO, BatchManager
-from app.services.glossary import (
-    ChronologyService,
-    GlossaryService,
-    PresetService,
-    parse_aliases_json,
-)
+from app.services.batch_manager import AmalgamScheduler, BatchJobDTO, BatchManager
+from app.services.glossary import ChronologyService, GlossaryService, PresetService
 from app.services.ingestor import IngestCommitResult, IngestPreview, SmartIngestor
 from app.services.llm_gateway import LLMGateway
 from app.services.model_catalog import (
@@ -73,7 +56,7 @@ from app.services.model_catalog import (
     build_model_select_options,
     format_model_catalog_summary,
 )
-from app.services.pipeline import FlagItem, FootnoteItem, PipelineOrchestrator, PipelineRunResult
+from app.services.pipeline import FootnoteItem, PipelineOrchestrator, PipelineRunResult
 from app.services.scraper import WebScraper
 from app.services.supervisor import (
     AISupervisorService,
@@ -82,488 +65,50 @@ from app.services.supervisor import (
     SupervisorFinding,
     SystemEventDTO,
 )
+from app.services.workspace_dtos import (
+    AlignedParagraphRow,
+    ApiKeyStatusDTO,
+    BookExportSummaryDTO,
+    ChapterStageFileDTO,
+    ChapterSummaryDTO,
+    ChapterWorkspaceDTO,
+    GlossaryTermDTO,
+    LogFileStatusDTO,
+    PresetDTO,
+    ProjectCardDTO,
+    RevisionDTO,
+    UsageSummaryDTO,
+    _chapter_to_summary_dto,
+    _glossary_to_dto,
+    _parse_flags_json,
+    _parse_footnotes_json,
+    _preset_to_dto,
+    _revision_to_dto,
+)
+from app.services.workspace_files import (
+    get_log_file_status,
+    materialize_chapter_stage_file,
+    open_chapter_stage_in_system_editor,
+    open_log_file_in_system_editor,
+    safe_sync_chapter_stage_files,
+    sync_chapter_stage_files,
+)
+from app.services.workspace_html import (
+    _build_unicode_boundary_pattern,
+    _escape_text_with_breaks,
+    _find_non_overlapping_span,
+    _split_non_empty_paragraphs,
+    build_aligned_paragraphs,
+    compute_word_diff_html,
+    render_highlighted_paragraph_html,
+)
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset(
     {"submitted", "in_progress", "validating", "finalizing", "queued", "running"}
 )
-_STAGE_FILE_LABELS: dict[Literal["raw", "draft", "final"], str] = {
-    "raw": "Оригінал",
-    "draft": "Чорновик",
-    "final": "Редактура (Фінал)",
-}
-_TOKEN_RE: re.Pattern[str] = re.compile(r"\S+|\s+")
 _UNSET: Any = object()
-_NON_CJK_WORD_CLASS = (
-    r"[^\W\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]"
-)
-_NON_CJK_WORD_CHAR_RE: re.Pattern[str] = re.compile(_NON_CJK_WORD_CLASS)
-
-
-@dataclass(frozen=True, slots=True)
-class ProjectCardDTO:
-    """Зведена картка проєкту для дашборду без витоку ORM-об'єктів у UI."""
-
-    id: int
-    title: str
-    author: str
-    description: str
-    language_preset_id: int | None
-    preset_name: str
-    autopilot_mode: bool
-    stage1_model: str
-    stage2_model: str
-    stage3_model: str
-    supervisor_model: str
-    circuit_breaker_tripped: bool
-    total_chapters: int
-    edited_chapters: int
-    translated_chapters: int
-    error_chapters: int
-    progress_ratio: float
-    active_batches: int
-    total_cost_usd: float
-    total_input_tokens: int
-    total_cached_tokens: int
-    total_output_tokens: int
-    unresolved_critical_events: int
-
-
-@dataclass(frozen=True, slots=True)
-class ChapterSummaryDTO:
-    """Стислі відомості про главу для списку навігації та впливу глосарію."""
-
-    id: int
-    project_id: int
-    chapter_number: int
-    title: str
-    status: ChapterStatus
-    is_manually_edited: bool
-    has_draft: bool
-    has_final: bool
-    char_count: int
-    updated_at: datetime
-    draft_char_count: int = 0
-    final_char_count: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class ChapterStageFileDTO:
-    """Метадані та вміст окремого текстового файла етапу глави."""
-
-    chapter_id: int
-    project_id: int
-    chapter_number: int
-    chapter_title: str
-    stage: Literal["raw", "draft", "final"]
-    stage_label: str
-    text: str
-    file_path: Path | None
-    char_count: int
-    word_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class LogFileStatusDTO:
-    """Стан централізованого файлу логів і останні замасковані рядки."""
-
-    log_path: Path
-    logs_dir: Path
-    exists: bool
-    size_bytes: int
-    rotated_count: int
-    recent_lines: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AlignedParagraphRow:
-    """Абзацно синхронізований рядок 3-колонкового редактора з безпечним HTML."""
-
-    index: int
-    raw_text: str
-    draft_text: str
-    final_text: str
-    draft_html: str
-    final_html: str
-    draft_flags: tuple[FlagItem, ...]
-    final_flags: tuple[FlagItem, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class RevisionDTO:
-    """Незмінний запис історії версій чорновика або фінального тексту глави."""
-
-    id: int
-    chapter_id: int
-    stage: RevisionStage
-    version_num: int
-    text_content: str
-    footnotes_json: str
-    flags_json: str
-    model_name: str
-    change_reason: RevisionReason
-    created_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class GlossaryTermDTO:
-    """DTO терміна глосарію для UI без прив'язки до SQLModel-сесії."""
-
-    id: int
-    project_id: int
-    original_term: str
-    translated_term: str
-    aliases: tuple[str, ...]
-    category: str
-    gender_or_notes: str
-    first_chapter_num: int
-    status: GlossaryStatus
-
-
-@dataclass(frozen=True, slots=True)
-class ChapterWorkspaceDTO:
-    """Повний зріз даних для 3-колонкової читалки, прапорців, версій та хронології."""
-
-    project_id: int
-    project_title: str
-    circuit_breaker_tripped: bool
-    chapter: ChapterSummaryDTO
-    raw_text: str
-    draft_text: str
-    final_text: str
-    chapter_summary: str
-    footnotes: list[FootnoteItem]
-    aligned_rows: list[AlignedParagraphRow]
-    revisions: list[RevisionDTO]
-    arc_summaries: list[tuple[int, int, str]]
-    recent_chronology: list[tuple[int, str, str]]
-    draft_flags: list[FlagItem]
-    final_flags: list[FlagItem]
-
-
-@dataclass(frozen=True, slots=True)
-class UsageSummaryDTO:
-    """Агрегована статистика токенів, кешування та вартості LLM."""
-
-    total_input_tokens: int
-    total_cached_tokens: int
-    total_output_tokens: int
-    total_cost_usd: float
-    cache_hit_ratio: float
-    by_stage: dict[str, dict[str, float | int]]
-
-
-@dataclass(frozen=True, slots=True)
-class ApiKeyStatusDTO:
-    """Статус наявності API-ключа провайдера без розкриття секретного значення."""
-
-    provider: str
-    env_var: str
-    is_configured: bool
-
-
-@dataclass(frozen=True, slots=True)
-class BookExportSummaryDTO:
-    """Підсумок експорту книги для UI без жорсткої залежності від модуля експорту."""
-
-    file_path: Path
-    format_code: str
-    chapter_count: int
-    image_count: int
-    footnote_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class PresetDTO:
-    """Мовний профіль (пресет) для вибору та редагування в UI."""
-
-    id: int
-    code: str
-    name: str
-    source_lang: str
-    target_lang: str
-    stage1_prompt: str
-    stage2_prompt: str
-    stage3_prompt: str
-    transliteration_rules: str
-    is_custom: bool
-
-
-def _escape_text_with_breaks(text: str) -> str:
-    """Екранує HTML-символи та перетворює переноси рядків на <br/>."""
-    return html.escape(text, quote=True).replace("\n", "<br/>")
-
-
-def _flag_meta(level: str) -> tuple[str, str, str]:
-    """Повертає нормалізовані (level, label_uk, short_tag) для тегу сумніву."""
-    if level == "critical":
-        return ("critical", "Критичне зауваження", "!")
-    return ("warning", "Сумнів перекладу", "?")
-
-
-def render_highlighted_paragraph_html(text: str, flags: Sequence[FlagItem]) -> str:
-    """Рендерить XSS-безпечний HTML абзацу з inline-підсвічуванням сумнівів."""
-    if not flags:
-        return _escape_text_with_breaks(text)
-
-    matched_spans: list[tuple[int, int, FlagItem]] = []
-    unmatched_flags: list[FlagItem] = []
-
-    for flag in flags:
-        quote = flag.quote.strip()
-        if not quote or not text:
-            unmatched_flags.append(flag)
-            continue
-
-        span = _find_non_overlapping_span(text, quote, matched_spans)
-        if span is None:
-            unmatched_flags.append(flag)
-            continue
-
-        matched_spans.append((span[0], span[1], flag))
-
-    matched_spans.sort(key=lambda item: item[0])
-
-    parts: list[str] = []
-    cursor = 0
-    for start, end, flag in matched_spans:
-        if start > cursor:
-            parts.append(_escape_text_with_breaks(text[cursor:start]))
-
-        safe_level, label_uk, short_tag = _flag_meta(flag.level)
-        escaped_expl = html.escape(flag.explanation.replace("\n", " ").strip(), quote=True)
-        escaped_quote = _escape_text_with_breaks(text[start:end])
-        parts.append(
-            f'<mark class="amalgam-flag amalgam-flag-{safe_level}" title="{escaped_expl}">'
-            f'<span class="amalgam-flag-badge" aria-label="{label_uk}">{short_tag}</span>'
-            f"{escaped_quote}</mark>"
-        )
-        cursor = end
-
-    if cursor < len(text):
-        parts.append(_escape_text_with_breaks(text[cursor:]))
-
-    for flag in unmatched_flags:
-        safe_level, label_uk, _ = _flag_meta(flag.level)
-        escaped_expl = html.escape(flag.explanation.replace("\n", " ").strip(), quote=True)
-        suffix = " " if parts else ""
-        parts.append(
-            f'{suffix}<span class="amalgam-flag amalgam-flag-{safe_level}" '
-            f'title="{escaped_expl}">[{label_uk}]</span>'
-        )
-
-    return "".join(parts)
-
-
-def _build_unicode_boundary_pattern(quote: str) -> re.Pattern[str]:
-    """Будує Unicode-коректний regex без хибних спрацьовувань \\b на кирилиці, CJK та пунктуації."""
-    escaped = re.escape(quote)
-    prefix = f"(?<!{_NON_CJK_WORD_CLASS})" if _NON_CJK_WORD_CHAR_RE.match(quote[0]) else ""
-    suffix = f"(?!{_NON_CJK_WORD_CLASS})" if _NON_CJK_WORD_CHAR_RE.match(quote[-1]) else ""
-    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
-
-
-def _find_non_overlapping_span(
-    text: str,
-    quote: str,
-    claimed: Sequence[tuple[int, int, FlagItem]],
-) -> tuple[int, int] | None:
-    """Шукає перше Unicode-коректне входження цитати, що не перетинається з уже підсвіченими."""
-    pattern = _build_unicode_boundary_pattern(quote)
-    for match in pattern.finditer(text):
-        start, end = match.span()
-        overlaps = any(not (end <= s or start >= e) for s, e, _ in claimed)
-        if not overlaps:
-            return (start, end)
-    return None
-
-
-def compute_word_diff_html(old_text: str, new_text: str) -> tuple[str, str]:
-    """Обчислює пословний XSS-безпечний HTML-diff двох версій тексту."""
-    old_tokens = _TOKEN_RE.findall(old_text)
-    new_tokens = _TOKEN_RE.findall(new_text)
-    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
-
-    old_parts: list[str] = []
-    new_parts: list[str] = []
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        old_chunk = "".join(_escape_text_with_breaks(tok) for tok in old_tokens[i1:i2])
-        new_chunk = "".join(_escape_text_with_breaks(tok) for tok in new_tokens[j1:j2])
-
-        if tag == "equal":
-            old_parts.append(old_chunk)
-            new_parts.append(new_chunk)
-        elif tag == "delete":
-            old_parts.append(f'<del class="amalgam-diff-del">{old_chunk}</del>')
-        elif tag == "insert":
-            new_parts.append(f'<ins class="amalgam-diff-ins">{new_chunk}</ins>')
-        elif tag == "replace":
-            old_parts.append(f'<del class="amalgam-diff-del">{old_chunk}</del>')
-            new_parts.append(f'<ins class="amalgam-diff-ins">{new_chunk}</ins>')
-
-    return "".join(old_parts), "".join(new_parts)
-
-
-def _split_non_empty_paragraphs(text: str) -> list[str]:
-    return [para.strip() for para in text.split("\n\n") if para.strip()]
-
-
-def _group_flags_by_paragraph(flags: Sequence[FlagItem]) -> dict[int, list[FlagItem]]:
-    grouped: dict[int, list[FlagItem]] = {}
-    for flag in flags:
-        target_idx = (
-            flag.matched_paragraph_index
-            if flag.matched_paragraph_index is not None
-            else flag.paragraph_index
-        )
-        grouped.setdefault(target_idx, []).append(flag)
-    return grouped
-
-
-def build_aligned_paragraphs(
-    raw_text: str,
-    draft_text: str,
-    final_text: str,
-    *,
-    draft_flags: Sequence[FlagItem] = (),
-    final_flags: Sequence[FlagItem] = (),
-) -> list[AlignedParagraphRow]:
-    """Синхронізує абзаци оригіналу, чорновика та фіналу з рендером підсвічування."""
-    raw_paras = _split_non_empty_paragraphs(raw_text)
-    draft_paras = _split_non_empty_paragraphs(draft_text)
-    final_paras = _split_non_empty_paragraphs(final_text)
-
-    row_count = max(len(raw_paras), len(draft_paras), len(final_paras))
-    if row_count == 0:
-        return []
-
-    draft_by_idx = _group_flags_by_paragraph(draft_flags)
-    final_by_idx = _group_flags_by_paragraph(final_flags)
-
-    rows: list[AlignedParagraphRow] = []
-    for idx in range(row_count):
-        raw_p = raw_paras[idx] if idx < len(raw_paras) else ""
-        draft_p = draft_paras[idx] if idx < len(draft_paras) else ""
-        final_p = final_paras[idx] if idx < len(final_paras) else ""
-        p_draft_flags = tuple(draft_by_idx.get(idx, ()))
-        p_final_flags = tuple(final_by_idx.get(idx, ()))
-
-        rows.append(
-            AlignedParagraphRow(
-                index=idx,
-                raw_text=raw_p,
-                draft_text=draft_p,
-                final_text=final_p,
-                draft_html=render_highlighted_paragraph_html(draft_p, p_draft_flags),
-                final_html=render_highlighted_paragraph_html(final_p, p_final_flags),
-                draft_flags=p_draft_flags,
-                final_flags=p_final_flags,
-            )
-        )
-    return rows
-
-
-def _parse_footnotes_json(raw_json: str) -> list[FootnoteItem]:
-    try:
-        parsed: Any = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError) as exc:
-        logger.warning("Пошкоджений JSON виносок глави: %s", exc)
-        return []
-    if not isinstance(parsed, list):
-        return []
-
-    items: list[FootnoteItem] = []
-    for entry in parsed:
-        try:
-            items.append(FootnoteItem.model_validate(entry))
-        except ValidationError as exc:
-            logger.warning("Пропущено некоректну виноску: %s", exc)
-    return items
-
-
-def _parse_flags_json(raw_json: str) -> list[FlagItem]:
-    try:
-        parsed: Any = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError) as exc:
-        logger.warning("Пошкоджений JSON прапорців ревізії: %s", exc)
-        return []
-    if not isinstance(parsed, list):
-        return []
-
-    items: list[FlagItem] = []
-    for entry in parsed:
-        try:
-            items.append(FlagItem.model_validate(entry))
-        except ValidationError as exc:
-            logger.warning("Пропущено некоректний прапорець: %s", exc)
-    return items
-
-
-def _chapter_to_summary_dto(chapter: Chapter) -> ChapterSummaryDTO:
-    assert chapter.id is not None
-    return ChapterSummaryDTO(
-        id=chapter.id,
-        project_id=chapter.project_id,
-        chapter_number=chapter.chapter_number,
-        title=chapter.title,
-        status=chapter.status,
-        is_manually_edited=chapter.is_manually_edited,
-        has_draft=bool(chapter.draft_text and chapter.draft_text.strip()),
-        has_final=bool(chapter.final_text and chapter.final_text.strip()),
-        char_count=len(chapter.raw_text),
-        updated_at=chapter.updated_at,
-        draft_char_count=len(chapter.draft_text or ""),
-        final_char_count=len(chapter.final_text or ""),
-    )
-
-
-def _revision_to_dto(rev: ChapterRevision) -> RevisionDTO:
-    assert rev.id is not None
-    return RevisionDTO(
-        id=rev.id,
-        chapter_id=rev.chapter_id,
-        stage=rev.stage,
-        version_num=rev.version_num,
-        text_content=rev.text_content,
-        footnotes_json=rev.footnotes_json,
-        flags_json=rev.flags_json,
-        model_name=rev.model_name,
-        change_reason=rev.change_reason,
-        created_at=rev.created_at,
-    )
-
-
-def _glossary_to_dto(term: GlossaryTerm) -> GlossaryTermDTO:
-    assert term.id is not None
-    return GlossaryTermDTO(
-        id=term.id,
-        project_id=term.project_id,
-        original_term=term.original_term,
-        translated_term=term.translated_term,
-        aliases=tuple(parse_aliases_json(term.aliases_json)),
-        category=term.category,
-        gender_or_notes=term.gender_or_notes,
-        first_chapter_num=term.first_chapter_num,
-        status=term.status,
-    )
-
-
-def _preset_to_dto(preset: LanguagePreset) -> PresetDTO:
-    assert preset.id is not None
-    return PresetDTO(
-        id=preset.id,
-        code=preset.code,
-        name=preset.name,
-        source_lang=preset.source_lang,
-        target_lang=preset.target_lang,
-        stage1_prompt=preset.stage1_prompt,
-        stage2_prompt=preset.stage2_prompt,
-        stage3_prompt=preset.stage3_prompt,
-        transliteration_rules=preset.transliteration_rules,
-        is_custom=preset.is_custom,
-    )
 
 
 class WorkspaceService:
@@ -575,6 +120,7 @@ class WorkspaceService:
         engine: Engine | None = None,
         settings: Settings | None = None,
         model_catalog: ModelCatalogService | None = None,
+        on_critical_alert: Callable[[SystemEventDTO], None] | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._engine = engine or get_engine(self._settings)
@@ -590,6 +136,7 @@ class WorkspaceService:
             engine=self._engine,
             settings=self._settings,
             gateway=self._gateway,
+            on_critical_alert=on_critical_alert,
         )
         self._orchestrator = PipelineOrchestrator(
             gateway=self._gateway,
@@ -599,12 +146,29 @@ class WorkspaceService:
             chronology_service=self._chronology_service,
             preset_service=self._preset_service,
         )
+        self._gateway.set_critical_alert_callback(self._supervisor.notify_event_if_critical)
+        self._orchestrator.set_critical_alert_callback(self._supervisor.notify_event_if_critical)
         self._batch_manager = BatchManager(
             engine=self._engine,
             settings=self._settings,
+            gateway=self._gateway,
             supervisor_service=self._supervisor,
         )
         self._exporter: Any | None = None
+        self._scheduler: AmalgamScheduler | None = None
+        self._restore_lock = threading.Lock()
+        self.last_bulk_skipped_manual_count: int = 0
+
+    def set_critical_alert_callback(
+        self,
+        callback: Callable[[SystemEventDTO], None] | None,
+    ) -> None:
+        """Встановлює або знімає колбек для системних CRITICAL-сповіщень."""
+        self._supervisor.set_critical_alert_callback(callback)
+
+    def attach_scheduler(self, scheduler: AmalgamScheduler | None) -> None:
+        """Прив'язує фоновий планувальник для безпечної паузи під час відновлення БД."""
+        self._scheduler = scheduler
 
     def _build_gateway(self) -> LLMGateway:
         return self._gateway
@@ -953,26 +517,6 @@ class WorkspaceService:
 
     def unlock_circuit_breaker(self, project_id: int) -> None:
         """Ручне розблокування конвеєра після спрацювання Watchdog / Circuit Breaker."""
-        with get_session(self._engine) as session:
-            project = session.get(Project, project_id)
-            if project is None:
-                raise PipelineError(f"Проєкт id={project_id} не знайдено.")
-
-            project.circuit_breaker_tripped = False
-            session.add(project)
-
-            events = list(
-                session.exec(
-                    select(SystemEvent)
-                    .where(SystemEvent.project_id == project_id)
-                    .where(SystemEvent.category == "circuit_breaker")
-                    .where(col(SystemEvent.is_resolved).is_(False))
-                ).all()
-            )
-            for evt in events:
-                evt.is_resolved = True
-                session.add(evt)
-
         self._build_gateway().unlock_circuit_breaker(project_id)
 
     def list_chapters(self, project_id: int) -> list[ChapterSummaryDTO]:
@@ -1338,7 +882,7 @@ class WorkspaceService:
             ("OpenRouter", "OPENROUTER_API_KEY", self._settings.openrouter_api_key),
             ("NVIDIA NIM", "NVIDIA_NIM_API_KEY", self._settings.nvidia_nim_api_key),
         )
-        statuses = [
+        return [
             ApiKeyStatusDTO(
                 provider=provider,
                 env_var=env_var,
@@ -1346,7 +890,6 @@ class WorkspaceService:
             )
             for provider, env_var, secret in secret_specs
         ]
-        return statuses
 
     def get_usage_summary(self, project_id: int | None = None) -> UsageSummaryDTO:
         """Агрегує витрати токенів, cache hit ratio та вартість у розрізі етапів."""
@@ -1544,13 +1087,65 @@ class WorkspaceService:
         """Створює гарячу резервну копію БД SQLite у WAL-режимі."""
         return self._backup_service.create_backup(label=label)
 
+    def export_database_copy(
+        self,
+        target_dir: Path | None = None,
+        *,
+        filename: str | None = None,
+    ) -> BackupInfo:
+        """Експортує узгоджену копію активної WAL БД у вибрану директорію."""
+        resolved_dir = (
+            target_dir
+            if target_dir is not None
+            else safe_resolve_path(self._settings.resolved_data_dir, "exports")
+        )
+        return self._backup_service.export_database_copy(resolved_dir, filename=filename)
+
     def list_backups(self) -> list[BackupInfo]:
         """Повертає список наявних резервних копій БД."""
         return self._backup_service.list_backups()
 
     def restore_backup(self, filename: str) -> Path:
-        """Відновлює БД із зазначеної резервної копії."""
-        return self._backup_service.restore_backup(filename)
+        """Безпечно відновлює БД із резервної копії з паузою планувальника та міграцією."""
+        with self._restore_lock:
+            scheduler = self._scheduler
+            was_active = bool(
+                scheduler is not None and scheduler.is_running and not scheduler.is_paused
+            )
+            paused_by_us = False
+
+            def _before_restore() -> None:
+                nonlocal paused_by_us
+                if was_active and scheduler is not None:
+                    drained = scheduler.pause_and_wait(timeout_seconds=10.0)
+                    paused_by_us = True
+                    if not drained:
+                        scheduler.resume()
+                        paused_by_us = False
+                        raise BackupError(
+                            "Не вдалося дочекатися завершення активних фонових завдань "
+                            "перед відновленням БД."
+                        )
+                try:
+                    dispose_engine(self._engine)
+                except Exception:
+                    if paused_by_us and scheduler is not None:
+                        scheduler.resume()
+                        paused_by_us = False
+                    raise
+
+            def _after_restore() -> None:
+                try:
+                    init_db(engine=self._engine, settings=self._settings)
+                finally:
+                    if paused_by_us and scheduler is not None:
+                        scheduler.resume()
+
+            return self._backup_service.restore_backup(
+                filename,
+                before_restore=_before_restore,
+                after_restore=_after_restore,
+            )
 
     def run_chapter_pipeline(
         self,
@@ -1566,7 +1161,7 @@ class WorkspaceService:
             self._safe_sync_chapter_stage_files(chapter_id)
             return result
         if mode == "stage1":
-            s1_result = orchestrator.run_stage1(chapter_id)
+            s1_result = orchestrator.run_stage1(chapter_id, force_overwrite=force_overwrite)
             self._safe_sync_chapter_stage_files(chapter_id)
             return PipelineRunResult(
                 chapter_id=chapter_id,
@@ -1575,7 +1170,7 @@ class WorkspaceService:
                 flags=list(s1_result.flags),
             )
         if mode == "stage2":
-            s2_result = orchestrator.run_stage2(chapter_id)
+            s2_result = orchestrator.run_stage2(chapter_id, force_overwrite=force_overwrite)
             self._safe_sync_chapter_stage_files(chapter_id)
             return PipelineRunResult(
                 chapter_id=chapter_id,
@@ -1600,130 +1195,26 @@ class WorkspaceService:
         stage: Literal["raw", "draft", "final"],
     ) -> ChapterStageFileDTO:
         """Матеріалізує текст етапу глави у .txt-файл під data/chapters/ і повертає DTO."""
-        if stage not in _STAGE_FILE_LABELS:
-            raise PipelineError(f"Невідомий етап файлу глави: '{stage}'.")
-
-        with get_session(self._engine) as session:
-            chapter = session.get(Chapter, chapter_id)
-            if chapter is None:
-                raise PipelineError(f"Главу id={chapter_id} не знайдено.")
-            project_id = chapter.project_id
-            chapter_number = chapter.chapter_number
-            chapter_title = chapter.title
-            if stage == "raw":
-                text = chapter.raw_text or ""
-            elif stage == "draft":
-                text = chapter.draft_text or ""
-            else:
-                text = chapter.final_text or ""
-
-        stage_label = _STAGE_FILE_LABELS[stage]
-        if not text.strip():
-            return ChapterStageFileDTO(
-                chapter_id=chapter_id,
-                project_id=project_id,
-                chapter_number=chapter_number,
-                chapter_title=chapter_title,
-                stage=stage,
-                stage_label=stage_label,
-                text="",
-                file_path=None,
-                char_count=0,
-                word_count=0,
-            )
-
-        target_path = safe_resolve_path(
-            self._settings.chapters_dir,
-            Path(f"project_{project_id}") / f"chapter_{chapter_number:04d}_{stage}.txt",
-        )
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
-        try:
-            tmp_path.write_text(text, encoding="utf-8")
-            os.replace(tmp_path, target_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        return ChapterStageFileDTO(
-            chapter_id=chapter_id,
-            project_id=project_id,
-            chapter_number=chapter_number,
-            chapter_title=chapter_title,
-            stage=stage,
-            stage_label=stage_label,
-            text=text,
-            file_path=target_path,
-            char_count=len(text),
-            word_count=len(text.split()),
-        )
+        return materialize_chapter_stage_file(self._engine, self._settings, chapter_id, stage)
 
     def sync_chapter_stage_files(self, chapter_id: int) -> dict[str, Path]:
         """Оновлює .txt-файли для всіх непорожніх етапів глави на диску."""
-        synced: dict[str, Path] = {}
-        stage_keys: tuple[Literal["raw", "draft", "final"], ...] = ("raw", "draft", "final")
-        for stage in stage_keys:
-            dto = self.materialize_chapter_stage_file(chapter_id, stage)
-            if dto.file_path is not None:
-                synced[stage] = dto.file_path
-        return synced
+        return sync_chapter_stage_files(self._engine, self._settings, chapter_id)
 
     def _safe_sync_chapter_stage_files(self, chapter_id: int) -> None:
-        try:
-            self.sync_chapter_stage_files(chapter_id)
-        except OSError as exc:
-            logger.warning(
-                "Не вдалося оновити файли етапів глави id=%d (можливо, файл відкрито): %s",
-                chapter_id,
-                exc,
-            )
-
-    def _open_path_in_os(self, resolved: Path) -> Path:
-        """Відкриває перевірений локальний файл у системній програмі ОС."""
-        if os.name == "nt" and hasattr(os, "startfile"):
-            os.startfile(str(resolved))  # noqa: S606
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(resolved)])  # noqa: S603, S607
-        else:
-            subprocess.Popen(["xdg-open", str(resolved)])  # noqa: S603, S607
-        return resolved
+        safe_sync_chapter_stage_files(self._engine, self._settings, chapter_id)
 
     def open_chapter_stage_in_system_editor(self, file_path: Path | str) -> Path:
         """Безпечно відкриває збережений файл етапу глави у системному редакторі ОС."""
-        resolved = safe_resolve_path(self._settings.chapters_dir, file_path)
-        if not resolved.is_file():
-            raise PipelineError(f"Файл етапу не знайдено: {resolved.name}")
-        return self._open_path_in_os(resolved)
+        return open_chapter_stage_in_system_editor(self._settings, file_path)
 
     def get_log_file_status(self, *, max_lines: int = 120) -> LogFileStatusDTO:
         """Повертає метадані централізованого файлу логів і його останні рядки."""
-        log_path = self._settings.log_file_path
-        logs_dir = self._settings.logs_dir
-        exists = log_path.is_file()
-        size_bytes = log_path.stat().st_size if exists else 0
-        rotated_count = count_rotated_log_files(log_path)
-        secrets = collect_configured_secrets(self._settings)
-        recent = tuple(
-            read_log_tail(log_path, max_lines=max_lines, extra_secrets=secrets)
-        )
-        return LogFileStatusDTO(
-            log_path=log_path,
-            logs_dir=logs_dir,
-            exists=exists,
-            size_bytes=size_bytes,
-            rotated_count=rotated_count,
-            recent_lines=recent,
-        )
+        return get_log_file_status(self._settings, max_lines=max_lines)
 
     def open_log_file_in_system_editor(self) -> Path:
         """Відкриває централізований файл логів у системному текстовому редакторі ОС."""
-        self._settings.logs_dir.mkdir(parents=True, exist_ok=True)
-        resolved = safe_resolve_path(self._settings.logs_dir, self._settings.log_file_path)
-        if not resolved.is_file():
-            logger.info("Створено файл централізованого журналу: %s", resolved)
-            if not resolved.is_file():
-                resolved.write_text("", encoding="utf-8")
-        return self._open_path_in_os(resolved)
+        return open_log_file_in_system_editor(self._settings)
 
     def run_chapters_pipeline(
         self,
@@ -1733,11 +1224,13 @@ class WorkspaceService:
         mode: Literal["full", "stage1", "stage2", "stage3"] = "full",
         force_overwrite: bool = False,
     ) -> list[PipelineRunResult]:
-        """Послідовно запускає конвеєр для вибраних глав, зупиняючись при критичних помилках."""
+        """Послідовно запускає конвеєр для вибраних глав, пропускаючи ручні без прапорця."""
+        self.last_bulk_skipped_manual_count = 0
         if mode not in ("full", "stage1", "stage2", "stage3"):
             raise PipelineError(f"Невідомий режим запуску конвеєра: '{mode}'.")
 
         ordered_ids = list(dict.fromkeys(chapter_ids))
+        manual_by_chapter: dict[int, bool] = {}
         with get_session(self._engine) as session:
             if session.get(Project, project_id) is None:
                 raise PipelineError(f"Проєкт id={project_id} не знайдено.")
@@ -1748,13 +1241,17 @@ class WorkspaceService:
                 for offset in range(0, len(ordered_ids), chunk_size):
                     batch_ids = ordered_ids[offset : offset + chunk_size]
                     rows = session.exec(
-                        select(col(Chapter.id), col(Chapter.project_id)).where(
-                            col(Chapter.id).in_(batch_ids)
-                        )
+                        select(
+                            col(Chapter.id),
+                            col(Chapter.project_id),
+                            col(Chapter.is_manually_edited),
+                        ).where(col(Chapter.id).in_(batch_ids))
                     ).all()
-                    for cid, pid in rows:
+                    for cid, pid, is_manual in rows:
                         if cid is not None:
-                            project_by_chapter[int(cid)] = int(pid)
+                            cid_i = int(cid)
+                            project_by_chapter[cid_i] = int(pid)
+                            manual_by_chapter[cid_i] = bool(is_manual)
 
                 missing_ids = [cid for cid in ordered_ids if cid not in project_by_chapter]
                 if missing_ids:
@@ -1772,6 +1269,13 @@ class WorkspaceService:
 
         results: list[PipelineRunResult] = []
         for chapter_id in ordered_ids:
+            if not force_overwrite and manual_by_chapter.get(chapter_id, False):
+                logger.info(
+                    "Масовий запуск: пропущено главу id=%d (захист ручного редагування).",
+                    chapter_id,
+                )
+                self.last_bulk_skipped_manual_count += 1
+                continue
             try:
                 results.append(
                     self.run_chapter_pipeline(
@@ -1780,6 +1284,14 @@ class WorkspaceService:
                         force_overwrite=force_overwrite,
                     )
                 )
+            except ManualEditProtectionError:
+                if force_overwrite:
+                    raise
+                logger.info(
+                    "Масовий запуск: пропущено главу id=%d (ManualEditProtectionError).",
+                    chapter_id,
+                )
+                self.last_bulk_skipped_manual_count += 1
             except (CircuitBreakerError, SafetyRefusalError):
                 raise
         return results
@@ -1857,6 +1369,10 @@ __all__ = [
     "SystemEventDTO",
     "UsageSummaryDTO",
     "WorkspaceService",
+    "_build_unicode_boundary_pattern",
+    "_escape_text_with_breaks",
+    "_find_non_overlapping_span",
+    "_split_non_empty_paragraphs",
     "build_aligned_paragraphs",
     "build_model_select_options",
     "compute_word_diff_html",

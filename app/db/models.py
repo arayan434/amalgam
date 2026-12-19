@@ -93,6 +93,7 @@ class Project(SQLModel, table=True):
     stage3_model: str = Field(default="")
     supervisor_model: str = Field(default="")
     circuit_breaker_tripped: bool = Field(default=False)
+    consecutive_failures: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=utc_now)
 
 

@@ -20,6 +20,7 @@ from app.db.session import reset_default_engine as real_reset_default_engine
 from app.services.workspace_service import WorkspaceService
 from app.ui import router as router_module
 from app.ui import theme as theme_module
+from app.ui import tray as tray_module
 from app.ui.tray import AmalgamTrayApp, create_tray_icon_image, run_desktop_runtime
 
 
@@ -435,8 +436,8 @@ def test_main_modes_share_workspace_service_and_shutdown_cleanly(
         def start(self) -> None:
             self.started = True
 
-        def shutdown(self, *, wait: bool = False) -> None:
-            del wait
+        def shutdown(self, wait: bool = True, timeout_seconds: float = 10.0) -> None:
+            del wait, timeout_seconds
             self.shutdown_calls += 1
 
     created_schedulers: list[_FakeScheduler] = []
@@ -481,7 +482,7 @@ def test_main_modes_share_workspace_service_and_shutdown_cleanly(
                 del detached
                 return None
 
-        monkeypatch.setattr(main_module, "AmalgamTrayApp", _CapturingTrayApp)
+        monkeypatch.setattr(tray_module, "AmalgamTrayApp", _CapturingTrayApp)
         main_module._run_tray_mode(settings)
 
         tray_call = run_web_ui_calls[-1]
@@ -499,3 +500,384 @@ def test_main_modes_share_workspace_service_and_shutdown_cleanly(
             if isinstance(svc, WorkspaceService):
                 svc._engine.dispose()
         real_reset_default_engine()
+
+
+def test_lazy_pystray_import_in_main_and_tray_subprocess() -> None:
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env.pop("PYSTRAY_BACKEND", None)
+    code = (
+        "import sys; "
+        "import main; "
+        "import app.ui.tray; "
+        "assert 'pystray' not in sys.modules, 'pystray was imported eagerly!'; "
+        "print('OK')"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}, stdout={proc.stdout!r}"
+    assert "OK" in proc.stdout
+
+
+def test_make_shutdown_handler_is_strictly_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_calls = 0
+    shutdown_args: list[tuple[bool, float]] = []
+    stop_calls = 0
+
+    def _fake_reset() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
+    class _FakeScheduler:
+        def shutdown(self, wait: bool = True, timeout_seconds: float = 10.0) -> None:
+            shutdown_args.append((wait, timeout_seconds))
+
+    class _FakeTray:
+        def stop(self) -> None:
+            nonlocal stop_calls
+            stop_calls += 1
+
+    monkeypatch.setattr(main_module, "reset_default_engine", _fake_reset)
+    handler = main_module._make_shutdown_handler(
+        _FakeScheduler(),  # type: ignore[arg-type]
+        tray_app=_FakeTray(),  # type: ignore[arg-type]
+    )
+    handler()
+    handler()
+
+    assert shutdown_args == [(True, 10.0)]
+    assert stop_calls == 1
+    assert reset_calls == 1
+
+
+def test_validate_web_ui_binding_rules(tmp_data_dir: Path) -> None:
+    from pydantic import SecretStr
+
+    from app.core.exceptions import ConfigurationError
+
+    settings_no_token = Settings(data_dir=tmp_data_dir, app_auth_token=None)
+    assert router_module.validate_web_ui_binding("127.0.0.1", settings_no_token) is True
+    assert router_module.validate_web_ui_binding("localhost", settings_no_token) is True
+    assert router_module.validate_web_ui_binding("::1", settings_no_token) is True
+    assert router_module.validate_web_ui_binding("[::1]", settings_no_token) is True
+
+    with pytest.raises(ConfigurationError):
+        router_module.validate_web_ui_binding("0.0.0.0", settings_no_token)  # noqa: S104
+
+    with pytest.raises(ConfigurationError):
+        router_module.validate_web_ui_binding("192.168.1.50", settings_no_token)
+
+    settings_with_token = Settings(
+        data_dir=tmp_data_dir,
+        app_auth_token=SecretStr("super-secret-token"),
+    )
+    assert router_module.validate_web_ui_binding("0.0.0.0", settings_with_token) is False  # noqa: S104
+    assert router_module.validate_web_ui_binding("127.0.0.1", settings_with_token) is True
+
+
+def test_localhost_security_middleware_host_origin_and_auth() -> None:
+    import base64
+
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    # 1. Loopback-захист без токена
+    app_local = FastAPI()
+    app_local.add_middleware(
+        router_module.LocalhostSecurityMiddleware,
+        is_loopback=True,
+        auth_token="",
+    )
+
+    @app_local.get("/ping")
+    def _ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(app_local) as client:
+        assert client.get("/ping", headers={"Host": "127.0.0.1:8080"}).status_code == 200
+        assert client.get("/ping", headers={"Host": "localhost:8080"}).status_code == 200
+        assert client.get("/ping", headers={"Host": "[::1]:8080"}).status_code == 200
+        assert client.get("/ping", headers={"Host": "evil.example"}).status_code == 403
+        assert (
+            client.get(
+                "/ping",
+                headers={"Host": "127.0.0.1:8080", "Origin": "http://localhost:8080"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/ping",
+                headers={"Host": "127.0.0.1:8080", "Origin": "http://[::1]:8080"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/ping",
+                headers={"Host": "127.0.0.1:8080", "Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                "/ping",
+                headers={"Host": "127.0.0.1:8080", "Origin": "null"},
+            ).status_code
+            == 403
+        )
+
+    # 2. Перевірка APP_AUTH_TOKEN (Bearer, Basic, X-Amalgam-Token, HttpOnly cookie)
+    token = "my-strong-token"  # noqa: S105
+    app_auth = FastAPI()
+    app_auth.add_middleware(
+        router_module.LocalhostSecurityMiddleware,
+        is_loopback=False,
+        auth_token=token,
+    )
+
+    @app_auth.get("/secure")
+    def _secure() -> dict[str, bool]:
+        return {"ok": True}
+
+    basic_val = base64.b64encode(f"user:{token}".encode()).decode("ascii")
+    with TestClient(app_auth) as client:
+        unauth = client.get("/secure", headers={"Host": "0.0.0.0:8080"})
+        assert unauth.status_code == 401
+        assert "Basic" in unauth.headers.get("www-authenticate", "")
+
+        assert (
+            client.get(
+                "/secure",
+                headers={"Host": "0.0.0.0:8080", "Authorization": "Bearer wrong"},
+            ).status_code
+            == 401
+        )
+        res_x = client.get(
+            "/secure",
+            headers={"Host": "0.0.0.0:8080", "X-Amalgam-Token": token},
+        )
+        assert res_x.status_code == 200
+        assert "amalgam_auth" in res_x.cookies
+
+        assert (
+            client.get(
+                "/secure",
+                headers={"Host": "0.0.0.0:8080", "Authorization": f"Bearer {token}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/secure",
+                headers={"Host": "0.0.0.0:8080", "Authorization": f"Basic {basic_val}"},
+            ).status_code
+            == 200
+        )
+        # Повторний запит працює по HttpOnly cookie, виставленій після успішного входу
+        assert client.get("/secure", headers={"Host": "0.0.0.0:8080"}).status_code == 200
+
+
+def test_localhost_security_middleware_headers_malformed_hosts_and_secure_cookie() -> None:
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    # 1. Заголовки безпеки та блокування некоректних Host / Origin
+    app_local = FastAPI()
+    app_local.add_middleware(
+        router_module.LocalhostSecurityMiddleware,
+        is_loopback=True,
+        auth_token="",
+    )
+
+    @app_local.get("/ping")
+    def _ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    malformed_hosts = [
+        "127.0.0.1:8080@evil.com",
+        "[::1]evil",
+        "[::1]:abc",
+        "[::1]:0",
+        "[::1]:99999",
+        "127.0.0.1:0",
+        "127.0.0.1:99999",
+        "127.0.0.1:8080/path",
+        "127.0.0.1:8080?x=1",
+        "127.0.0.1:8080#frag",
+        "[127.0.0.1]:8080",
+        "127.0.0.1 8080",
+    ]
+    with TestClient(app_local) as client:
+        ok_resp = client.get("/ping", headers={"Host": "127.0.0.1:8080"})
+        assert ok_resp.status_code == 200
+        assert ok_resp.headers.get("x-content-type-options") == "nosniff"
+        assert ok_resp.headers.get("x-frame-options") == "DENY"
+        assert ok_resp.headers.get("referrer-policy") == "no-referrer"
+
+        for bad_host in malformed_hosts:
+            assert (
+                client.get("/ping", headers={"Host": bad_host}).status_code == 403
+            ), f"Очікували 403 для Host={bad_host!r}"
+
+        assert (
+            client.get(
+                "/ping",
+                headers={"Host": "127.0.0.1:8080", "Origin": "http://user:pass@localhost:8080"},
+            ).status_code
+            == 403
+        )
+
+    # 2. Non-loopback: чужий Origin відхиляється, збіжний дозволяється; Secure cookie на HTTPS
+    token = "https-secret-token"  # noqa: S105
+    app_remote = FastAPI()
+    app_remote.add_middleware(
+        router_module.LocalhostSecurityMiddleware,
+        is_loopback=False,
+        auth_token=token,
+    )
+
+    @app_remote.get("/secure")
+    def _secure() -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(app_remote) as http_client:
+        assert (
+            http_client.get(
+                "/secure",
+                headers={
+                    "Host": "amalgam.example:8080",
+                    "Origin": "https://evil.example",
+                    "X-Amalgam-Token": token,
+                },
+            ).status_code
+            == 403
+        )
+        ok_same_origin = http_client.get(
+            "/secure",
+            headers={
+                "Host": "amalgam.example:8080",
+                "Origin": "https://amalgam.example:8080",
+                "X-Amalgam-Token": token,
+            },
+        )
+        assert ok_same_origin.status_code == 200
+        assert ok_same_origin.headers.get("x-content-type-options") == "nosniff"
+        assert ok_same_origin.headers.get("x-frame-options") == "DENY"
+        assert ok_same_origin.headers.get("referrer-policy") == "no-referrer"
+        plain_set_cookie = ok_same_origin.headers.get("set-cookie", "")
+        assert "HttpOnly" in plain_set_cookie
+        assert "SameSite=Lax" in plain_set_cookie
+        assert "Max-Age=86400" in plain_set_cookie
+        assert "Path=/" in plain_set_cookie
+        assert "Secure" not in plain_set_cookie
+
+        fwd_https = http_client.get(
+            "/secure",
+            headers={
+                "Host": "amalgam.example",
+                "X-Forwarded-Proto": "https, http",
+                "X-Amalgam-Token": token,
+            },
+        )
+        assert fwd_https.status_code == 200
+        assert "Secure" in fwd_https.headers.get("set-cookie", "")
+
+    with TestClient(app_remote, base_url="https://amalgam.example") as https_client:
+        https_resp = https_client.get(
+            "/secure",
+            headers={"Host": "amalgam.example", "X-Amalgam-Token": token},
+        )
+        assert https_resp.status_code == 200
+        assert "Secure" in https_resp.headers.get("set-cookie", "")
+
+
+def test_localhost_security_middleware_websocket_enforcement() -> None:
+    from starlette.applications import Starlette
+    from starlette.routing import WebSocketRoute
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocket, WebSocketDisconnect
+
+    token = "ws-secret-token"  # noqa: S105
+
+    async def _ws_endpoint(websocket: WebSocket) -> None:
+        await websocket.accept()
+        data = await websocket.receive_text()
+        await websocket.send_text(f"echo:{data}")
+
+    app_ws = Starlette(routes=[WebSocketRoute("/ws", _ws_endpoint)])
+    app_ws.add_middleware(
+        router_module.LocalhostSecurityMiddleware,
+        is_loopback=True,
+        auth_token=token,
+    )
+
+    valid_cookie = router_module._compute_auth_cookie_value(token)
+    with TestClient(app_ws) as client:
+        # Чужий Host -> 1008
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_host,
+            client.websocket_connect(
+                "/ws",
+                headers={"Host": "evil.example", "X-Amalgam-Token": token},
+            ),
+        ):
+            pass
+        assert exc_host.value.code == 1008
+
+        # Чужий Origin -> 1008
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_origin,
+            client.websocket_connect(
+                "/ws",
+                headers={
+                    "Host": "127.0.0.1:8080",
+                    "Origin": "https://evil.example",
+                    "X-Amalgam-Token": token,
+                },
+            ),
+        ):
+            pass
+        assert exc_origin.value.code == 1008
+
+        # Відсутній токен -> 1008
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_auth,
+            client.websocket_connect(
+                "/ws",
+                headers={"Host": "127.0.0.1:8080", "Origin": "http://localhost:8080"},
+            ),
+        ):
+            pass
+        assert exc_auth.value.code == 1008
+
+        # Валідний loopback + токен -> OK
+        with client.websocket_connect(
+            "/ws",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "http://localhost:8080",
+                "X-Amalgam-Token": token,
+            },
+        ) as ws:
+            ws.send_text("hello")
+            assert ws.receive_text() == "echo:hello"
+
+        # Валідний loopback + HttpOnly cookie -> OK
+        with client.websocket_connect(
+            "/ws",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "http://[::1]:8080",
+                "Cookie": f"amalgam_auth={valid_cookie}",
+            },
+        ) as ws:
+            ws.send_text("cookie")
+            assert ws.receive_text() == "echo:cookie"

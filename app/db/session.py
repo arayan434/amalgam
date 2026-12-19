@@ -12,10 +12,11 @@ from typing import Any
 import yaml
 from sqlalchemy import Engine, event
 from sqlalchemy.exc import SQLAlchemyError
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import DatabaseError
+from app.db.migrations import migrate_database
 from app.db.models import LanguagePreset
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,11 @@ def get_engine(settings: Settings | None = None) -> Engine:
     return new_engine
 
 
+def dispose_engine(engine: Engine) -> None:
+    """Закриває пул з'єднань SQLAlchemy Engine, зберігаючи глобальний реєстр."""
+    engine.dispose()
+
+
 def reset_default_engine() -> None:
     """Закриває та скидає глобальний Engine (корисно для тестів і коректного завершення)."""
     global _default_engine, _default_db_path
@@ -133,7 +139,17 @@ def seed_language_presets(
     yaml_files = sorted(presets_dir.glob("*.yaml")) + sorted(presets_dir.glob("*.yml"))
     with get_session(engine) as session:
         for yaml_file in yaml_files:
-            raw_data = yaml.safe_load(yaml_file.read_text(encoding="utf-8"))
+            try:
+                raw_text = yaml_file.read_text(encoding="utf-8")
+                raw_data = yaml.safe_load(raw_text)
+            except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "Не вдалося прочитати або розібрати YAML-пресет '%s': %s",
+                    yaml_file.name,
+                    exc,
+                )
+                continue
+
             if not isinstance(raw_data, dict):
                 logger.warning("Пропущено некоректний YAML-пресет: %s", yaml_file.name)
                 continue
@@ -175,7 +191,11 @@ def init_db(
     """Ініціалізує схему БД (усі 10 таблиць) та завантажує стартові мовні профілі."""
     cfg = settings or get_settings()
     target_engine = engine or get_engine(cfg)
-    SQLModel.metadata.create_all(target_engine)
+    migrate_database(
+        target_engine,
+        backups_dir=cfg.backups_dir,
+        busy_timeout_ms=cfg.sqlite_busy_timeout_ms,
+    )
 
     resolved_presets = presets_dir if presets_dir is not None else cfg.resolved_presets_dir
     seed_language_presets(target_engine, resolved_presets)

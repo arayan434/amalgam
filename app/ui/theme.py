@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-from collections.abc import Callable
-from typing import Any, Literal
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, TypeVar
 
 from nicegui import app, ui
 
@@ -23,6 +23,8 @@ THEME_MODE_LABELS: dict[ThemeMode, str] = {
     "auto": "Системна (авто)",
 }
 _VALID_THEME_MODES: frozenset[str] = frozenset({"light", "dark", "auto"})
+DEFAULT_PAGE_SIZE: int = 50
+_T = TypeVar("_T")
 
 AMALGAM_THEME_CSS: str = """
 :root {
@@ -35,6 +37,7 @@ AMALGAM_THEME_CSS: str = """
     --amalgam-text-muted: #4b5563;
     --amalgam-primary: #1d4ed8;
     --amalgam-primary-contrast: #ffffff;
+    --amalgam-accent: #1d4ed8;
     --amalgam-warning-bg: #fef3c7;
     --amalgam-warning-border: #b45309;
     --amalgam-warning-text: #78350f;
@@ -65,6 +68,7 @@ body.body--dark {
     --amalgam-text-muted: #cbd5e1;
     --amalgam-primary: #2563eb;
     --amalgam-primary-contrast: #ffffff;
+    --amalgam-accent: #93c5fd;
     --amalgam-warning-bg: #451a03;
     --amalgam-warning-border: #f59e0b;
     --amalgam-warning-text: #fde68a;
@@ -270,6 +274,16 @@ body {
     border-radius: 8px;
     padding: 2.5rem 1.5rem;
     min-height: 220px;
+}
+
+.amalgam-code {
+    background-color: var(--amalgam-surface-alt);
+    border: 1px solid var(--amalgam-border-subtle);
+    color: var(--amalgam-text);
+    font-family: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+    line-height: 1.6;
+    border-radius: 6px;
+    padding: 0.75rem 1rem;
 }
 """
 
@@ -764,3 +778,72 @@ def render_circuit_breaker_banner(
             color="negative",
             on_click=on_unlock,
         ).classes("min-h-[40px]")
+
+
+def paginate_items(
+    items: Sequence[_T],
+    page: int,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> tuple[list[_T], int, int]:
+    """Повертає (елементи_поточної_сторінки, безпечний_номер_сторінки, усього_сторінок)."""
+    safe_size = max(1, page_size)
+    total_pages = max(1, (len(items) + safe_size - 1) // safe_size)
+    current_page = min(max(1, page), total_pages)
+    start = (current_page - 1) * safe_size
+    return list(items[start : start + safe_size]), current_page, total_pages
+
+
+def render_pagination_controls(
+    *,
+    current_page: int,
+    total_pages: int,
+    total_items: int,
+    on_page_change: Callable[[int], Any],
+) -> None:
+    """Рендерить компактні доступні елементи навігації сторінками (Prev / Next)."""
+    if total_pages <= 1:
+        return
+
+    with ui.row().classes(
+        "w-full items-center justify-between gap-2 flex-wrap px-2 py-2"
+    ):
+        ui.label(
+            f"Сторінка {current_page} із {total_pages} (усього записів: {total_items})"
+        ).classes("text-xs text-[var(--amalgam-text-muted)] tabular-nums")
+        with ui.row().classes("items-center gap-2"):
+            prev_btn = ui.button(
+                "Попередня",
+                icon="chevron_left",
+                on_click=lambda: on_page_change(max(1, current_page - 1)),
+            ).props('dense outline no-caps aria-label="Попередня сторінка"')
+            if current_page <= 1:
+                prev_btn.disable()
+            next_btn = ui.button(
+                "Наступна",
+                icon="chevron_right",
+                on_click=lambda: on_page_change(min(total_pages, current_page + 1)),
+            ).props('dense outline no-caps aria-label="Наступна сторінка"')
+            if current_page >= total_pages:
+                next_btn.disable()
+
+
+def render_partial_error_card(
+    *,
+    title: str,
+    message: str,
+    on_retry: Callable[[], Any],
+) -> None:
+    """Рендерить картку часткової помилки секції з кнопкою повторної спроби."""
+    with ui.row().classes(
+        "amalgam-critical-banner w-full items-center justify-between gap-3 flex-wrap"
+    ):
+        with ui.row().classes("items-start gap-2.5 flex-1 min-w-[220px]"):
+            ui.icon("error_outline", size="22px")
+            with ui.column().classes("gap-0.5"):
+                ui.label(title).classes("text-sm font-bold")
+                ui.label(message).classes("text-xs")
+        ui.button(
+            "Спробувати ще раз",
+            icon="refresh",
+            on_click=on_retry,
+        ).props("outline dense no-caps").classes("min-h-[34px]")

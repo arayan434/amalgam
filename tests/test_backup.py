@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -120,7 +122,11 @@ def test_restore_backup_recovers_deleted_data(tmp_data_dir: Path) -> None:
         with get_session(engine) as session:
             session.add(Project(title="Original Novel", author="Author A"))
 
-        service = BackupService(db_path=db_path, backups_dir=backups_dir)
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            weekly_retention_count=0,
+        )
         backup = service.create_backup(label="before_delete")
 
         with get_session(engine) as session:
@@ -172,11 +178,18 @@ def test_backup_security_and_error_cases(tmp_data_dir: Path) -> None:
         service.restore_backup(corrupt_backup.name)
 
 
-def test_backup_module_never_uses_shutil_copy() -> None:
+def test_backup_module_never_uses_shutil_copy_on_active_db() -> None:
     backup_source = Path(__file__).resolve().parents[1] / "app" / "services" / "backup.py"
     source_text = backup_source.read_text(encoding="utf-8")
-    assert "shutil.copy" not in source_text
-    assert "import shutil" not in source_text
+    assert "shutil.copy(" not in source_text
+    # shutil.copy2 дозволений виключно у функції копіювання вже перевіреного знімка
+    lines_with_copy2 = [
+        line.strip() for line in source_text.splitlines() if "shutil.copy2" in line
+    ]
+    assert lines_with_copy2 == ["shutil.copy2(src_path, tmp_path)"]
+    assert "_db_path" not in source_text.split("def _copy_verified_snapshot_atomically")[1].split(
+        "def _list_backups_in_dir"
+    )[0]
 
 
 def test_create_backup_is_atomic_and_rejects_corrupt_output(
@@ -194,7 +207,11 @@ def test_create_backup_is_atomic_and_rejects_corrupt_output(
         with get_session(engine) as session:
             session.add(Project(title="Atomic Test"))
 
-        service = BackupService(db_path=db_path, backups_dir=backups_dir)
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            weekly_retention_count=0,
+        )
 
         replace_calls: list[tuple[Path, Path]] = []
         orig_replace = os.replace
@@ -318,3 +335,325 @@ def test_restore_backup_works_even_at_retention_limit_one(tmp_data_dir: Path) ->
             assert session.exec(select(Project)).one().title == "Saved State"
     finally:
         verify_engine.dispose()
+
+
+def test_secondary_backup_mirroring_and_pruning(tmp_data_dir: Path) -> None:
+    db_path = tmp_data_dir / "secondary.db"
+    backups_dir = tmp_data_dir / "backups"
+    secondary_dir = tmp_data_dir / "secondary_backups"
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Mirrored Novel"))
+
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            retention_count=2,
+            secondary_backup_dir=secondary_dir,
+            weekly_retention_count=0,
+        )
+        created: list[BackupInfo] = []
+        for idx in range(4):
+            info = service.create_backup(label=f"m{idx}")
+            assert info.secondary_copy_error is None
+            assert info.secondary_path is not None
+            assert info.secondary_path.exists()
+            assert info.secondary_path.parent == secondary_dir.resolve()
+            os.utime(info.file_path, (1_700_001_000 + idx, 1_700_001_000 + idx))
+            os.utime(info.secondary_path, (1_700_001_000 + idx, 1_700_001_000 + idx))
+            created.append(info)
+
+        secondary_files = sorted(p.name for p in secondary_dir.glob("amalgam_backup_*.db"))
+        assert len(secondary_files) == 2
+        assert set(secondary_files) == {created[-1].filename, created[-2].filename}
+
+        with closing(sqlite3.connect(str(secondary_dir / created[-1].filename))) as conn:
+            assert conn.execute("SELECT title FROM projects;").fetchall() == [("Mirrored Novel",)]
+    finally:
+        engine.dispose()
+
+
+def test_secondary_backup_failure_sets_error_without_failing_primary(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_data_dir / "secondary_fail.db"
+    backups_dir = tmp_data_dir / "backups"
+    secondary_dir = tmp_data_dir / "secondary_fail_dir"
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Resilient Novel"))
+
+        def fail_copy(_src: Path, _dst: Path) -> Path:
+            raise OSError("disk full on secondary drive")
+
+        monkeypatch.setattr(shutil, "copy2", fail_copy)
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            secondary_backup_dir=secondary_dir,
+            weekly_retention_count=0,
+        )
+        info = service.create_backup(label="resilient")
+        assert info.file_path.exists()
+        assert info.secondary_path is None
+        assert info.secondary_copy_error is not None
+        assert "disk full" in info.secondary_copy_error
+    finally:
+        engine.dispose()
+
+
+def test_weekly_backup_creation_exclusion_from_list_and_pruning(tmp_data_dir: Path) -> None:
+    db_path = tmp_data_dir / "weekly.db"
+    backups_dir = tmp_data_dir / "backups"
+    weekly_dir = backups_dir / "weekly"
+    weekly_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Weekly Novel"))
+
+        # Створюємо 3 попередні тижневі файли
+        for idx, name in enumerate(
+            [
+                "amalgam_weekly_2025_W01.db",
+                "amalgam_weekly_2025_W02.db",
+                "amalgam_weekly_2025_W03.db",
+            ]
+        ):
+            old_file = weekly_dir / name
+            old_file.write_bytes(b"placeholder")
+            os.utime(old_file, (1_700_000_000 + idx, 1_700_000_000 + idx))
+
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            weekly_retention_count=2,
+        )
+        info = service.create_backup(label="week_run")
+
+        iso_year, iso_week, _ = datetime.now(UTC).isocalendar()
+        expected_weekly_name = f"amalgam_weekly_{iso_year}_W{iso_week:02d}.db"
+
+        # list_backups() має повертати лише верхній рівень backups_dir
+        assert [b.filename for b in service.list_backups()] == [info.filename]
+
+        weekly_list = service.list_weekly_backups()
+        assert len(weekly_list) == 2
+        assert weekly_list[0].filename == expected_weekly_name
+        assert weekly_list[1].filename == "amalgam_weekly_2025_W03.db"
+        assert (weekly_dir / expected_weekly_name).exists()
+
+        # Другий бекап того ж тижня не перезаписує наявний тижневий знімок
+        first_mtime_ns = (weekly_dir / expected_weekly_name).stat().st_mtime_ns
+        service.create_backup(label="week_run_2")
+        assert (weekly_dir / expected_weekly_name).stat().st_mtime_ns == first_mtime_ns
+        assert len(service.list_weekly_backups()) == 2
+    finally:
+        engine.dispose()
+
+
+def test_export_database_copy_atomic_and_safe(tmp_data_dir: Path) -> None:
+    db_path = tmp_data_dir / "export_src.db"
+    backups_dir = tmp_data_dir / "backups"
+    export_dir = tmp_data_dir / "user_export"
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Exported Novel", author="Exporter"))
+
+        service = BackupService(db_path=db_path, backups_dir=backups_dir)
+
+        auto_export = service.export_database_copy(export_dir)
+        assert auto_export.file_path.exists()
+        assert auto_export.file_path.parent == export_dir.resolve()
+        assert auto_export.filename.startswith("amalgam_export_")
+
+        named_export = service.export_database_copy(export_dir, filename="my_snapshot.db")
+        assert named_export.filename == "my_snapshot.db"
+        assert list(export_dir.glob("*.tmp")) == []
+
+        with closing(sqlite3.connect(str(named_export.file_path))) as conn:
+            assert conn.execute("PRAGMA quick_check;").fetchall() == [("ok",)]
+            assert conn.execute("SELECT title FROM projects;").fetchall() == [("Exported Novel",)]
+
+        with pytest.raises(PathSecurityError):
+            service.export_database_copy(export_dir, filename="../escape.db")
+    finally:
+        engine.dispose()
+
+
+def test_restore_backup_hooks_order_and_finally_on_error(
+    tmp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.backup as backup_mod
+
+    db_path = tmp_data_dir / "hooks.db"
+    backups_dir = tmp_data_dir / "backups"
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Hook State"))
+
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            weekly_retention_count=0,
+        )
+        backup = service.create_backup(label="hook_ok")
+    finally:
+        engine.dispose()
+
+    events: list[str] = []
+    orig_run_backup = backup_mod._run_sqlite_backup
+
+    def tracked_restore(src: Path, dst: Path, *, timeout_seconds: float) -> None:
+        if dst == db_path.resolve():
+            events.append("overwrite")
+        orig_run_backup(src, dst, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(backup_mod, "_run_sqlite_backup", tracked_restore)
+    service.restore_backup(
+        backup.filename,
+        before_restore=lambda: events.append("before"),
+        after_restore=lambda: events.append("after"),
+    )
+    assert events == ["before", "overwrite", "after"]
+
+    # Збій посеред відновлення: after_restore все одно викликається у finally
+    fail_events: list[str] = []
+
+    def failing_restore(src: Path, dst: Path, *, timeout_seconds: float) -> None:
+        if dst == db_path.resolve():
+            fail_events.append("overwrite_fail")
+            raise BackupError("simulated mid-restore failure")
+        orig_run_backup(src, dst, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(backup_mod, "_run_sqlite_backup", failing_restore)
+    with pytest.raises(BackupError, match="simulated mid-restore failure"):
+        service.restore_backup(
+            backup.filename,
+            before_restore=lambda: fail_events.append("before"),
+            after_restore=lambda: fail_events.append("after"),
+        )
+    assert fail_events == ["before", "overwrite_fail", "after"]
+
+    # Відсутній/пошкоджений бекап: хуки не викликаються взагалі
+    guard_events: list[str] = []
+    with pytest.raises(BackupError):
+        service.restore_backup(
+            "does_not_exist.db",
+            before_restore=lambda: guard_events.append("before"),
+            after_restore=lambda: guard_events.append("after"),
+        )
+    assert guard_events == []
+
+
+def test_restore_rejects_hidden_temp_and_newer_schema_before_hooks(
+    tmp_data_dir: Path,
+) -> None:
+    from app.db.migrations import CURRENT_SCHEMA_VERSION
+
+    db_path = tmp_data_dir / "schema_guard.db"
+    backups_dir = tmp_data_dir / "backups"
+    engine = create_db_engine(db_path)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Live V2"))
+
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            weekly_retention_count=0,
+        )
+        valid_backup = service.create_backup(label="future")
+
+        # Прихований та не-.db файл мають відхилятися одразу
+        hidden = backups_dir / ".amalgam_backup_hidden.db"
+        hidden.write_bytes(valid_backup.file_path.read_bytes())
+        tmp_file = backups_dir / "amalgam_backup_temp.tmp"
+        tmp_file.write_bytes(valid_backup.file_path.read_bytes())
+
+        hook_calls: list[str] = []
+        with pytest.raises(BackupError):
+            service.restore_backup(
+                hidden.name,
+                before_restore=lambda: hook_calls.append("before"),
+                after_restore=lambda: hook_calls.append("after"),
+            )
+        with pytest.raises(BackupError):
+            service.restore_backup(
+                tmp_file.name,
+                before_restore=lambda: hook_calls.append("before"),
+                after_restore=lambda: hook_calls.append("after"),
+            )
+
+        # Бекап із новішою схемою (CURRENT_SCHEMA_VERSION + 1) блокується ДО pre_restore та хуків
+        with closing(sqlite3.connect(str(valid_backup.file_path))) as conn:
+            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1};")
+            conn.commit()
+
+        with pytest.raises(BackupError, match="новіша"):
+            service.restore_backup(
+                valid_backup.filename,
+                before_restore=lambda: hook_calls.append("before"),
+                after_restore=lambda: hook_calls.append("after"),
+            )
+
+        assert hook_calls == []
+        assert not any(".pre_restore." in item.filename for item in service.list_backups())
+        with get_session(engine) as session:
+            assert session.exec(select(Project)).one().title == "Live V2"
+    finally:
+        engine.dispose()
+
+
+def test_backup_concurrent_operations_serialize_without_deadlock(tmp_data_dir: Path) -> None:
+    import threading
+
+    db_path = tmp_data_dir / "concurrent.db"
+    backups_dir = tmp_data_dir / "backups"
+    export_dir = tmp_data_dir / "exports"
+    engine = create_db_engine(db_path)
+    errors: list[Exception] = []
+
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "empty_presets")
+        with get_session(engine) as session:
+            session.add(Project(title="Concurrent Novel"))
+
+        service = BackupService(
+            db_path=db_path,
+            backups_dir=backups_dir,
+            retention_count=3,
+            weekly_retention_count=0,
+        )
+
+        def worker(idx: int) -> None:
+            try:
+                service.create_backup(label=f"w{idx}")
+                service.prune_old_backups()
+                service.export_database_copy(export_dir, filename=f"exp_{idx}.db")
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+        assert errors == []
+        assert len(service.list_backups()) <= 3
+    finally:
+        engine.dispose()

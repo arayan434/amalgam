@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import logging
 import multiprocessing
+import threading
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from nicegui import app as nicegui_app
 
@@ -16,7 +18,9 @@ from app.services.batch_manager import AmalgamScheduler
 from app.services.supervisor import SystemEventDTO
 from app.services.workspace_service import WorkspaceService
 from app.ui.router import DEFAULT_WINDOW_SIZE, run_web_ui
-from app.ui.tray import AmalgamTrayApp, run_desktop_runtime
+
+if TYPE_CHECKING:
+    from app.ui.tray import AmalgamTrayApp
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +76,20 @@ def _build_scheduler(
     on_critical_alert: Callable[[SystemEventDTO], None] | None = None,
 ) -> tuple[AmalgamScheduler, WorkspaceService]:
     """Створює фоновий планувальник опитування батчів та щоденних WAL-бекапів."""
-    service = workspace_service or WorkspaceService(settings=settings)
-    if on_critical_alert is not None:
-        service._supervisor._on_critical_alert = on_critical_alert
+    if workspace_service is None:
+        service = WorkspaceService(
+            settings=settings,
+            on_critical_alert=on_critical_alert,
+        )
+    else:
+        service = workspace_service
+        if on_critical_alert is not None:
+            service.set_critical_alert_callback(on_critical_alert)
     scheduler = AmalgamScheduler(
         poll_batches_fn=service.poll_active_batches,
         backup_db_fn=service.create_backup,
     )
+    service.attach_scheduler(scheduler)
     return scheduler, service
 
 
@@ -88,10 +99,17 @@ def _make_shutdown_handler(
     tray_app: AmalgamTrayApp | None = None,
 ) -> Callable[[], None]:
     """Повертає ідемпотентний обробник завершення планувальника, трею та БД."""
+    lock = threading.Lock()
+    closed = False
 
     def _on_shutdown() -> None:
+        nonlocal closed
+        with lock:
+            if closed:
+                return
+            closed = True
         try:
-            scheduler.shutdown(wait=False)
+            scheduler.shutdown(wait=True, timeout_seconds=10.0)
         finally:
             if tray_app is not None:
                 tray_app.stop()
@@ -137,6 +155,8 @@ def _run_serve_mode(settings: Settings, *, show: bool) -> None:
 
 
 def _run_tray_mode(settings: Settings) -> None:
+    from app.ui.tray import AmalgamTrayApp, run_desktop_runtime
+
     app_url = f"http://{settings.app_host}:{settings.app_port}"
     tray_holder: dict[str, AmalgamTrayApp] = {}
 
@@ -169,11 +189,11 @@ def _run_tray_mode(settings: Settings) -> None:
                 on_shutdown=on_shutdown,
             ),
             start_scheduler_fn=scheduler.start,
-            stop_scheduler_fn=lambda: scheduler.shutdown(wait=False),
+            stop_scheduler_fn=lambda: scheduler.shutdown(wait=True, timeout_seconds=10.0),
             tray_app=tray_app,
             detached_tray=False,
         )
-        server_thread.join(timeout=5.0)
+        server_thread.join(timeout=10.0)
     finally:
         on_shutdown()
 

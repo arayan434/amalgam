@@ -1076,3 +1076,63 @@ def test_generate_batch_mini_report_scopes_usage_by_batch_job(tmp_data_dir: Path
         assert project_wide.total_cost_usd == pytest.approx(0.825)
     finally:
         engine.dispose()
+
+
+def test_set_critical_alert_callback_and_notify_event_if_critical(tmp_data_dir: Path) -> None:
+    engine, settings, project_id = _setup_db(tmp_data_dir)
+    alerts: list[SystemEventDTO] = []
+    try:
+        with get_session(engine) as session:
+            info_ev = SystemEvent(
+                project_id=project_id,
+                level=EventLevel.INFO,
+                category="sync",
+                message="info",
+            )
+            warn_ev = SystemEvent(
+                project_id=project_id,
+                level=EventLevel.WARNING,
+                category="glossary",
+                message="warn",
+            )
+            crit_ev = SystemEvent(
+                project_id=project_id,
+                level=EventLevel.CRITICAL,
+                category="safety_refusal",
+                message="critical failure",
+            )
+            session.add(info_ev)
+            session.add(warn_ev)
+            session.add(crit_ev)
+            session.flush()
+            session.refresh(info_ev)
+            session.refresh(warn_ev)
+            session.refresh(crit_ev)
+
+        service = AISupervisorService(engine=engine, settings=settings)
+        # Без колбеку не падає
+        service.notify_event_if_critical(crit_ev)
+
+        service.set_critical_alert_callback(alerts.append)
+        service.notify_event_if_critical(info_ev)
+        service.notify_event_if_critical(warn_ev)
+        assert alerts == []
+
+        service.notify_event_if_critical(crit_ev)
+        assert len(alerts) == 1
+        assert alerts[0].id == crit_ev.id
+        assert alerts[0].level == EventLevel.CRITICAL
+        assert alerts[0].deep_link == f"/project/{project_id}/supervisor"
+
+        # Збій колбеку ізолюється
+        def _boom(_dto: SystemEventDTO) -> None:
+            raise RuntimeError("UI offline")
+
+        service.set_critical_alert_callback(_boom)
+        service.notify_event_if_critical(crit_ev)
+
+        # Зняття колбеку
+        service.set_critical_alert_callback(None)
+        service.notify_event_if_critical(crit_ev)
+    finally:
+        engine.dispose()

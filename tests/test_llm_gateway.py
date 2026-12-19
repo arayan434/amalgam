@@ -766,3 +766,260 @@ def test_watchdog_allows_stage1_and_short_chapter_reasoning_overhead(
         assert exc_info.value.reason == "output_ratio_exceeded"
     finally:
         engine.dispose()
+
+
+def test_consecutive_failures_persist_across_gateway_instances_and_reset_on_unlock(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gw1 = LLMGateway(engine=engine, settings=settings, sleep_fn=lambda _s: None)
+        gw1.record_failure(project_id=project_id, chapter_id=chapter_id, detail="fail-1")
+        gw1.record_failure(project_id=project_id, chapter_id=chapter_id, detail="fail-2")
+
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 2
+            assert project.circuit_breaker_tripped is False
+
+        # Симулюємо рестарт процесу новим екземпляром LLMGateway
+        gw2 = LLMGateway(engine=engine, settings=settings, sleep_fn=lambda _s: None)
+        gw2.record_failure(project_id=project_id, chapter_id=chapter_id, detail="fail-3")
+
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 3
+            assert project.circuit_breaker_tripped is False
+
+        # 4-й послідовний збій (> 3) зриває Circuit Breaker
+        with pytest.raises(CircuitBreakerError) as exc_info:
+            gw2.record_failure(project_id=project_id, chapter_id=chapter_id, detail="fail-4")
+        assert exc_info.value.reason == "consecutive_failures"
+
+        gw2.unlock_circuit_breaker(project_id)
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.circuit_breaker_tripped is False
+            assert project.consecutive_failures == 0
+
+        # Перевіряємо reset_failure_counter окремо
+        gw2.record_failure(project_id=project_id, chapter_id=chapter_id, detail="fail-after-unlock")
+        gw2.reset_failure_counter(project_id)
+        with get_session(engine) as session:
+            project = session.get(Project, project_id)
+            assert project is not None
+            assert project.consecutive_failures == 0
+    finally:
+        engine.dispose()
+
+
+def test_check_circuit_breaker_and_budget_blocks_tripped_and_over_budget(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    configured = settings.model_copy(update={"circuit_breaker_token_budget_limit": 100})
+    try:
+        gateway = LLMGateway(engine=engine, settings=configured, sleep_fn=lambda _s: None)
+        # Поки ліміт не перевищено і breaker відкритий — перевірка проходить
+        gateway.check_circuit_breaker_and_budget(project_id, chapter_id=chapter_id)
+
+        with get_session(engine) as session:
+            session.add(
+                ApiUsageLog(
+                    project_id=project_id,
+                    chapter_id=chapter_id,
+                    stage="stage2",
+                    model_name="test-model",
+                    input_tokens=80,
+                    cached_tokens=0,
+                    output_tokens=50,
+                    cost_usd=0.01,
+                )
+            )
+
+        with pytest.raises(CircuitBreakerError) as budget_exc:
+            gateway.check_circuit_breaker_and_budget(project_id, chapter_id=chapter_id)
+        assert budget_exc.value.reason == "token_budget_exceeded"
+
+        with pytest.raises(CircuitBreakerError) as tripped_exc:
+            gateway.check_circuit_breaker_and_budget(project_id, chapter_id=chapter_id)
+        assert tripped_exc.value.reason == "already_tripped"
+    finally:
+        engine.dispose()
+
+
+def test_on_critical_event_invoked_on_safety_refusal_and_cb_trip(
+    tmp_data_dir: Path,
+) -> None:
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    received: list[SystemEvent] = []
+
+    def _collect(ev: SystemEvent) -> None:
+        received.append(ev)
+
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(content="", finish_reason="SAFETY"),
+            sleep_fn=lambda _s: None,
+            on_critical_event=_collect,
+        )
+        with pytest.raises(SafetyRefusalError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert len(received) == 1
+        assert received[0].category == "safety_refusal"
+        assert received[0].level == EventLevel.CRITICAL
+        assert received[0].id is not None
+
+        # Зміна колбеку через set_critical_alert_callback + спрацювання CB
+        received_cb: list[SystemEvent] = []
+        gateway.set_critical_alert_callback(received_cb.append)
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            content="унікальний текст без повторів",
+            prompt_tokens=100,
+            completion_tokens=400,
+        )
+        with pytest.raises(CircuitBreakerError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert len(received_cb) == 1
+        assert received_cb[0].category == "circuit_breaker"
+        assert received_cb[0].level == EventLevel.CRITICAL
+        assert received_cb[0].id is not None
+
+        # Помилка всередині колбеку не приховує SafetyRefusalError / CircuitBreakerError
+        def _broken_cb(_ev: SystemEvent) -> None:
+            raise RuntimeError("Notification failed")
+
+        gateway.unlock_circuit_breaker(project_id)
+        gateway.set_critical_alert_callback(_broken_cb)
+        gateway._completion_fn = lambda **_kwargs: _make_mock_response(
+            content="", finish_reason="SAFETY"
+        )
+        with pytest.raises(SafetyRefusalError):
+            gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+    finally:
+        engine.dispose()
+
+
+def test_trip_deduplicates_events_unlock_atomic_and_length_warning(
+    tmp_data_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from app.core.exceptions import PipelineError
+    from app.db.models import BatchJob
+
+    engine, settings, project_id, chapter_id = _setup_project_and_chapter(tmp_data_dir)
+    try:
+        gateway = LLMGateway(
+            engine=engine,
+            settings=settings,
+            completion_fn=lambda **_kwargs: _make_mock_response(
+                content="<translation>Обрізано</translation>",
+                finish_reason="length",
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+        # 1. finish_reason=length пише попередження
+        with caplog.at_level(logging.WARNING):
+            resp = gateway.complete(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                stage="stage2",
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert resp.finish_reason == "length"
+        assert any("finish_reason=length" in rec.message for rec in caplog.records)
+
+        # 2. Подвійне спрацювання CB не дублює CRITICAL SystemEvent
+        with pytest.raises(CircuitBreakerError):
+            gateway._trip_circuit_breaker(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                reason="test_trip",
+                message="First trip",
+            )
+        with pytest.raises(CircuitBreakerError):
+            gateway._trip_circuit_breaker(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                reason="test_trip",
+                message="Duplicate trip",
+            )
+
+        with get_session(engine) as session:
+            cb_events = list(
+                session.exec(
+                    select(SystemEvent)
+                    .where(SystemEvent.project_id == project_id)
+                    .where(SystemEvent.category == "circuit_breaker")
+                    .where(SystemEvent.level == EventLevel.CRITICAL)
+                ).all()
+            )
+            assert len(cb_events) == 1
+
+            # Створюємо paused_cb пакет для перевірки атомарного відновлення
+            paused_job = BatchJob(
+                project_id=project_id,
+                provider="openai",
+                external_batch_id="b-paused-cb",
+                stage="stage2",
+                status="paused_cb",
+            )
+            session.add(paused_job)
+            session.flush()
+            assert paused_job.id is not None
+            paused_job_id = paused_job.id
+
+        # 3. Неіснуючий проєкт -> PipelineError
+        with pytest.raises(PipelineError):
+            gateway.unlock_circuit_breaker(999999)
+
+        # 4. Атомарне розблокування: CB=False, failures=0, подія resolved, paused_cb -> in_progress
+        gateway.unlock_circuit_breaker(project_id)
+        with get_session(engine) as session:
+            proj = session.get(Project, project_id)
+            assert proj is not None
+            assert proj.circuit_breaker_tripped is False
+            assert proj.consecutive_failures == 0
+
+            unresolved = list(
+                session.exec(
+                    select(SystemEvent)
+                    .where(SystemEvent.project_id == project_id)
+                    .where(SystemEvent.category == "circuit_breaker")
+                    .where(SystemEvent.level == EventLevel.CRITICAL)
+                ).all()
+            )
+            assert all(ev.is_resolved for ev in unresolved)
+
+            job_after = session.get(BatchJob, paused_job_id)
+            assert job_after is not None
+            assert job_after.status == "in_progress"
+    finally:
+        engine.dispose()

@@ -663,3 +663,35 @@ def test_chronology_rejects_overlapping_arcs_and_skips_whitespace_summaries(
 
     recent = chrono.get_recent_chapter_summaries(project_id, before_chapter=4, window_size=10)
     assert [ch.chapter_number for ch in recent] == [1, 3]
+
+
+def test_cjk_and_latin_mixed_word_boundaries(seeded_engine: Engine) -> None:
+    project_id = _create_project(seeded_engine)
+    service = GlossaryService(engine=seeded_engine)
+
+    service.upsert_extracted_terms(
+        project_id,
+        1,
+        [
+            ExtractedTermInput(original_term="HP", translated_term="ОЗ"),
+            ExtractedTermInput(original_term="S", translated_term="S-ранг"),
+            ExtractedTermInput(original_term="MP", translated_term="ОМ"),
+            ExtractedTermInput(original_term="NPC", translated_term="НІП"),
+            ExtractedTermInput(original_term="Alice", translated_term="Аліса"),
+            ExtractedTermInput(original_term="[System]", translated_term="[Система]"),
+            ExtractedTermInput(original_term="cat", translated_term="кіт"),
+        ],
+    )
+
+    assert [t.original_term for t in service.filter_for_text(project_id, "HP회복")] == ["HP"]
+    assert [t.original_term for t in service.filter_for_text(project_id, "S급")] == ["S"]
+    assert [t.original_term for t in service.filter_for_text(project_id, "MPを消費")] == ["MP"]
+    assert [t.original_term for t in service.filter_for_text(project_id, "NPC가")] == ["NPC"]
+    assert [t.original_term for t in service.filter_for_text(project_id, "Aliceさん")] == ["Alice"]
+    assert [t.original_term for t in service.filter_for_text(project_id, "[System] alert")] == [
+        "[System]"
+    ]
+
+    # Підрядок усередині латинського слова все ще не повинен спрацьовувати
+    assert service.filter_for_text(project_id, "scatter the category") == []
+    assert service.filter_for_text(project_id, "SS급") == []

@@ -9,6 +9,8 @@ import pytest
 
 # Вимикаємо мережеве завантаження карти цін LiteLLM під час тестів.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+# Використовуємо dummy-бекенд pystray під час тестів у headless-середовищі.
+os.environ.setdefault("PYSTRAY_BACKEND", "dummy")
 
 
 @pytest.fixture()

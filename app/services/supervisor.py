@@ -300,6 +300,27 @@ class AISupervisorService:
         self._gateway = gateway
         self._on_critical_alert = on_critical_alert
 
+    def set_critical_alert_callback(
+        self,
+        callback: Callable[[SystemEventDTO], None] | None,
+    ) -> None:
+        """Встановлює або знімає колбек для негайних CRITICAL-сповіщень UI/трею."""
+        self._on_critical_alert = callback
+
+    def notify_event_if_critical(self, event: SystemEvent) -> None:
+        """Конвертує подію у DTO та викликає колбек лише для CRITICAL-подій."""
+        if event.level != EventLevel.CRITICAL or self._on_critical_alert is None:
+            return
+        try:
+            dto = _event_to_dto(event)
+            self._on_critical_alert(dto)
+        except Exception as exc:
+            logger.warning(
+                "Помилка під час виклику on_critical_alert для події id=%s: %s",
+                event.id,
+                exc,
+            )
+
     def record_event(
         self,
         *,

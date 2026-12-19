@@ -8,10 +8,16 @@ import webbrowser
 from collections.abc import Callable
 from typing import Any
 
-import pystray
 from PIL import Image, ImageDraw
 
 logger = logging.getLogger(__name__)
+
+
+def _import_pystray() -> Any:
+    """Ліниво імпортує pystray лише під час фактичного запуску системного трею."""
+    import pystray
+
+    return pystray
 
 
 def create_tray_icon_image(size: int = 64) -> Image.Image:
@@ -75,12 +81,13 @@ class AmalgamTrayApp:
         self._on_open_browser: Callable[[str], Any] = on_open_browser or webbrowser.open
         self._on_backup_now = on_backup_now
         self._on_exit = on_exit
-        self._icon_factory: Callable[..., Any] = icon_factory or pystray.Icon
+        self._icon_factory: Callable[..., Any] | None = icon_factory
         self._icon: Any | None = None
         self._lock = threading.Lock()
         self._stopped = False
 
-    def _build_menu(self) -> pystray.Menu:
+    def _build_menu(self) -> Any:
+        pystray = _import_pystray()
         return pystray.Menu(
             pystray.MenuItem(
                 "Відкрити Amalgam у браузері",
@@ -98,8 +105,9 @@ class AmalgamTrayApp:
 
     def _ensure_icon(self) -> Any:
         if self._icon is None:
+            icon_factory = self._icon_factory or _import_pystray().Icon
             menu = self._build_menu()
-            self._icon = self._icon_factory(
+            self._icon = icon_factory(
                 "Amalgam",
                 create_tray_icon_image(),
                 "Amalgam — AI-переклад",

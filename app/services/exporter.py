@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 FB2_NS: str = "http://www.gribuser.ru/xml/fictionbook/2.0"
 XLINK_NS: str = "http://www.w3.org/1999/xlink"
 
+register_namespace("", FB2_NS)
+register_namespace("l", XLINK_NS)
+
 ITALIC_RE: re.Pattern[str] = re.compile(r"(?<!\*)\*(?!\s)([^*]+?)(?<!\s)\*(?!\*)")
 SCENE_BREAK_RE: re.Pattern[str] = re.compile(r"^(?:\*\s*){3,}$")
 FILENAME_UNSAFE_RE: re.Pattern[str] = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -271,8 +274,8 @@ def _parse_footnotes(raw_json: str, *, chapter_number: int) -> list[tuple[str, s
 
 
 def _guess_mime_type(path: Path, explicit_mime: str = "") -> str:
-    """Визначає MIME-тип зображення за явним значенням або розширенням файлу."""
-    cleaned = explicit_mime.strip().lower()
+    """Визначає санітизований MIME-тип зображення за явним значенням або розширенням файлу."""
+    cleaned = _sanitize_xml_text(explicit_mime).strip().lower()
     if cleaned:
         return cleaned
     ext_mime = EXT_TO_MIME.get(path.suffix.lower())
@@ -435,6 +438,24 @@ def _append_fb2_inline(
         _append_text_to_xml(parent, clean_text[pos:])
 
 
+def _render_epub_anchor_html(
+    anchor: str,
+    media_epub_paths: dict[str, str],
+) -> str:
+    """Формує XHTML-розмітку для якоря [[IMG:xxx]] або текстового заповнювача."""
+    img_path = media_epub_paths.get(anchor)
+    if img_path is not None:
+        escaped_src = html.escape(img_path, quote=True)
+        escaped_alt = html.escape(_sanitize_xml_text(anchor), quote=True)
+        return (
+            '<figure class="illustration">'
+            f'<img src="{escaped_src}" alt="{escaped_alt}"/>'
+            "</figure>"
+        )
+    placeholder = _sanitize_xml_text(f"[Ілюстрація: {anchor}]")
+    return f"<p>{html.escape(placeholder, quote=True)}</p>"
+
+
 def _render_epub_chapter_xhtml(
     chapter: _PreparedChapter,
     *,
@@ -450,25 +471,21 @@ def _render_epub_chapter_xhtml(
             continue
 
         if _is_system_window(block):
-            lines = [line.strip() for line in block.splitlines() if line.strip()]
-            inner_html = "".join(f"<p>{_format_xhtml_inline(line)}</p>" for line in lines)
-            body_parts.append(f'<div class="system-window">{inner_html}</div>')
+            inner_parts: list[str] = []
+            for kind, value in _split_block_with_anchors(block):
+                if kind == "anchor":
+                    inner_parts.append(_render_epub_anchor_html(value, media_epub_paths))
+                else:
+                    for line in value.splitlines():
+                        stripped_line = line.strip()
+                        if stripped_line:
+                            inner_parts.append(f"<p>{_format_xhtml_inline(stripped_line)}</p>")
+            body_parts.append(f'<div class="system-window">{"".join(inner_parts)}</div>')
             continue
 
         for kind, value in _split_block_with_anchors(block):
             if kind == "anchor":
-                img_path = media_epub_paths.get(value)
-                if img_path is not None:
-                    escaped_src = html.escape(img_path, quote=True)
-                    escaped_alt = html.escape(_sanitize_xml_text(value), quote=True)
-                    body_parts.append(
-                        '<figure class="illustration">'
-                        f'<img src="{escaped_src}" alt="{escaped_alt}"/>'
-                        "</figure>"
-                    )
-                else:
-                    placeholder = _sanitize_xml_text(f"[Ілюстрація: {value}]")
-                    body_parts.append(f"<p>{html.escape(placeholder, quote=True)}</p>")
+                body_parts.append(_render_epub_anchor_html(value, media_epub_paths))
             else:
                 lines = [line.strip() for line in value.splitlines() if line.strip()]
                 if lines:
@@ -545,7 +562,7 @@ def _export_epub(ctx: _ExportContext, output_path: Path) -> None:
         img_item = epub.EpubItem(
             uid=media.item_id,
             file_name=epub_img_path,
-            media_type=media.mime_type,
+            media_type=_sanitize_xml_text(media.mime_type),
             content=media_bytes,
         )
         book.add_item(img_item)
@@ -593,9 +610,6 @@ def _add_fb2_author(title_info: Element, author_raw: str) -> None:
 
 def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
     """Збирає та записує FB2 XML-книгу з екрануванням, бінарними медіа та примітками."""
-    register_namespace("", FB2_NS)
-    register_namespace("l", XLINK_NS)
-
     safe_book_title = _sanitize_xml_text(ctx.project_title.strip()) or "Без назви"
     safe_author = _sanitize_xml_text(ctx.project_author)
     safe_description = _sanitize_xml_text(ctx.project_description)
@@ -654,15 +668,28 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
 
             if _is_system_window(block):
                 cite = SubElement(section, _fb2_tag("cite"))
-                for line in block.splitlines():
-                    stripped_line = line.strip()
-                    if stripped_line:
+                for kind, value in _split_block_with_anchors(block):
+                    if kind == "anchor":
+                        media = ctx.media_by_anchor.get(value)
                         p_elem = SubElement(cite, _fb2_tag("p"))
-                        _append_fb2_inline(
-                            p_elem,
-                            stripped_line,
-                            note_id_by_token=note_id_by_token,
-                        )
+                        if media is not None:
+                            SubElement(
+                                p_elem,
+                                _fb2_tag("image"),
+                                {f"{{{XLINK_NS}}}href": f"#{media.item_id}"},
+                            )
+                        else:
+                            p_elem.text = _sanitize_xml_text(f"[Ілюстрація: {value}]")
+                    else:
+                        for line in value.splitlines():
+                            stripped_line = line.strip()
+                            if stripped_line:
+                                p_elem = SubElement(cite, _fb2_tag("p"))
+                                _append_fb2_inline(
+                                    p_elem,
+                                    stripped_line,
+                                    note_id_by_token=note_id_by_token,
+                                )
                 continue
 
             for kind, value in _split_block_with_anchors(block):
@@ -706,7 +733,7 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
         cover_bin = SubElement(
             root,
             _fb2_tag("binary"),
-            {"id": "cover", "content-type": ctx.cover.mime_type},
+            {"id": "cover", "content-type": _sanitize_xml_text(ctx.cover.mime_type)},
         )
         cover_bin.text = base64.b64encode(cover_bytes).decode("ascii")
 
@@ -719,7 +746,7 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
         bin_elem = SubElement(
             root,
             _fb2_tag("binary"),
-            {"id": media.item_id, "content-type": media.mime_type},
+            {"id": media.item_id, "content-type": _sanitize_xml_text(media.mime_type)},
         )
         bin_elem.text = base64.b64encode(media_bytes).decode("ascii")
 
@@ -727,15 +754,34 @@ def _export_fb2(ctx: _ExportContext, output_path: Path) -> None:
         ElementTree(root).write(handle, encoding="utf-8", xml_declaration=True)
 
 
-def _export_markdown(ctx: _ExportContext, output_path: Path) -> None:
-    """Формує та потоково записує книгу у форматі Markdown (.md)."""
+def _export_markdown(
+    ctx: _ExportContext,
+    output_path: Path,
+    *,
+    final_stem: str | None = None,
+) -> None:
+    """Формує та потоково записує книгу у форматі Markdown (.md) із копіюванням медіа."""
+    stem = final_stem if final_stem is not None else output_path.stem
+    media_subdir_name = f"{stem}_media"
+
+    if ctx.referenced_media:
+        media_target_dir = safe_resolve_path(output_path.parent, media_subdir_name)
+        media_target_dir.mkdir(parents=True, exist_ok=True)
+        for media in ctx.referenced_media:
+            dest_path = safe_resolve_path(media_target_dir, media.path.name)
+            media_bytes = _read_bounded_bytes(
+                media.path,
+                max_bytes=ctx.max_media_bytes,
+                label=f"ілюстрації '{media.anchor_code}'",
+            )
+            dest_path.write_bytes(media_bytes)
 
     def _replace_anchor_md(match: re.Match[str]) -> str:
         anchor = match.group(0)
         media = ctx.media_by_anchor.get(anchor)
         if media is None:
             return f"[Ілюстрація: {anchor}]"
-        return f"![Ілюстрація]({media.path.name})"
+        return f"![Ілюстрація]({media_subdir_name}/{media.path.name})"
 
     with output_path.open("w", encoding="utf-8") as handle:
         first_chunk = True
@@ -762,7 +808,7 @@ def _export_markdown(ctx: _ExportContext, output_path: Path) -> None:
 
                 if _is_system_window(block):
                     quoted_lines = [
-                        f"> {line.strip()}"
+                        f"> {IMG_ANCHOR_RE.sub(_replace_anchor_md, line.strip())}"
                         for line in block.splitlines()
                         if line.strip()
                     ]
@@ -864,7 +910,10 @@ class BookExporter:
         elif fmt == ExportFormat.FB2:
             _atomic_write(output_path, lambda tmp: _export_fb2(context, tmp))
         elif fmt == ExportFormat.MD:
-            _atomic_write(output_path, lambda tmp: _export_markdown(context, tmp))
+            _atomic_write(
+                output_path,
+                lambda tmp: _export_markdown(context, tmp, final_stem=output_path.stem),
+            )
         elif fmt == ExportFormat.TXT:
             _atomic_write(output_path, lambda tmp: _export_txt(context, tmp))
         else:
@@ -881,7 +930,8 @@ class BookExporter:
     def _load_export_context(self, project_id: int) -> _ExportContext:
         """Завантажує проєкт, глави порціями та валідовані медіа-ресурси з БД."""
         max_media_bytes = self._settings.max_upload_size_bytes or MAX_UPLOAD_SIZE_BYTES
-        data_root = self._settings.resolved_data_dir
+        covers_root = self._settings.covers_dir
+        media_root = self._settings.media_dir
 
         with get_session(self._engine) as session:
             project = session.get(Project, project_id)
@@ -907,7 +957,7 @@ class BookExporter:
 
             cover: _ValidatedMedia | None = None
             if cover_path_raw and cover_path_raw.strip():
-                resolved_cover = safe_resolve_path(data_root, cover_path_raw)
+                resolved_cover = safe_resolve_path(covers_root, cover_path_raw)
                 if not resolved_cover.exists() or not resolved_cover.is_file():
                     logger.warning(
                         "Файл обкладинки '%s' у проєкті id=%d не знайдено на диску; "
@@ -933,7 +983,7 @@ class BookExporter:
 
             media_by_anchor: dict[str, _ValidatedMedia] = {}
             for idx, asset in enumerate(db_assets, start=1):
-                resolved_media = safe_resolve_path(data_root, asset.file_path)
+                resolved_media = safe_resolve_path(media_root, asset.file_path)
                 if not resolved_media.exists() or not resolved_media.is_file():
                     logger.warning(
                         "Файл ілюстрації '%s' (якір %s) у проєкті id=%d не знайдено на диску; "

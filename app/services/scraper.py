@@ -50,6 +50,12 @@ BLOCK_TAG_NAMES: tuple[str, ...] = (
 )
 
 
+_NAT64_WELL_KNOWN_PREFIX: ipaddress.IPv6Network = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE_PREFIX: ipaddress.IPv6Network = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV4_TRANSLATED_PREFIX: ipaddress.IPv6Network = ipaddress.IPv6Network("::ffff:0:0/96")
+_IPV4_COMPATIBLE_PREFIX: ipaddress.IPv6Network = ipaddress.IPv6Network("::/96")
+
+
 @dataclass(frozen=True, slots=True)
 class ScrapeRequest:
     """Параметри запиту для веб-імпорту глав книги."""
@@ -62,18 +68,39 @@ class ScrapeRequest:
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Перевіряє, чи належить IP-адреса до приватних, локальних або службових діапазонів."""
-    if (
-        ip.is_private
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_LOCAL_USE_PREFIX:
+            return True
+        if ip.is_unspecified or ip.is_loopback:
+            return True
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_disallowed_ip(embedded_v4)
+        if ip.ipv4_mapped is not None and _is_disallowed_ip(ip.ipv4_mapped):
+            return True
+        if ip in _IPV4_TRANSLATED_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_disallowed_ip(embedded_v4):
+                return True
+        if ip in _IPV4_COMPATIBLE_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_disallowed_ip(embedded_v4):
+                return True
+        if ip.sixtofour is not None and _is_disallowed_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            teredo_server, teredo_client = ip.teredo
+            if _is_disallowed_ip(teredo_server) or _is_disallowed_ip(teredo_client):
+                return True
+    return (
+        ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
         or ip.is_loopback
         or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    ):
-        return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_disallowed_ip(ip.ipv4_mapped)
-    return False
+        or ip.is_private
+        or not ip.is_global
+    )
 
 
 def _resolve_host_ips(
@@ -81,7 +108,7 @@ def _resolve_host_ips(
     *,
     resolver_fn: Callable[[str], Sequence[str]] | None = None,
 ) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Розв'язує доменне ім'я у список IP-адрес для перевірки SSRF."""
+    """Розв'язує доменне ім'я у список IP-адрес для перевірки SSRF (fail-closed)."""
     raw_ips: list[str] = []
     try:
         if resolver_fn is not None:
@@ -91,13 +118,10 @@ def _resolve_host_ips(
             for _family, _type, _proto, _canonname, sockaddr in addr_infos:
                 if sockaddr and isinstance(sockaddr[0], str):
                     raw_ips.append(sockaddr[0])
-    except socket.gaierror as exc:
-        logger.debug(
-            "DNS-перевірку для '%s' пропущено (%s): офлайн-середовище або нерозв'язний хост.",
-            hostname,
-            exc,
-        )
-        return []
+    except (socket.gaierror, UnicodeError) as exc:
+        raise ScraperError(
+            f"Не вдалося розв'язати DNS для хоста '{hostname}' (SSRF fail-closed): {exc}"
+        ) from exc
 
     resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for raw_ip in raw_ips:
@@ -112,16 +136,22 @@ def _resolve_host_ips(
                 raw_ip,
                 hostname,
             )
+
+    if not resolved:
+        raise ScraperError(
+            f"DNS-розв'язання хоста '{hostname}' не повернуло жодної валідної IP-адреси "
+            "(SSRF fail-closed)."
+        )
     return resolved
 
 
-def validate_scrape_url(
+def validate_and_resolve_scrape_url(
     url: str,
     *,
     allow_private_hosts: bool = False,
     resolver_fn: Callable[[str], Sequence[str]] | None = None,
-) -> str:
-    """Валідує URL для скрапінгу та блокує локальні/приватні адреси і DNS-rebinding (SSRF)."""
+) -> tuple[str, str | None]:
+    """Валідує URL для скрапінгу та повертає (cleaned_url, pinned_ip) проти SSRF і TOCTOU."""
     cleaned = url.strip()
     if not cleaned:
         raise ScraperError("URL для веб-імпорту не може бути порожнім.")
@@ -134,42 +164,133 @@ def validate_scrape_url(
             "Дозволено лише http або https."
         )
 
+    if parsed.username is not None or parsed.password is not None:
+        raise ScraperError(
+            "URL із обліковими даними (userinfo) заборонено з міркувань безпеки (SSRF)."
+        )
+
     hostname = parsed.hostname
     if not hostname:
         raise ScraperError(f"У URL '{cleaned}' відсутнє коректне ім'я хоста.")
 
-    if not allow_private_hosts:
-        normalized_host = hostname.lower().rstrip(".")
-        if (
-            not normalized_host
-            or normalized_host == "localhost"
-            or normalized_host.endswith(".localhost")
-            or normalized_host.endswith(".local")
-            or normalized_host.endswith(".internal")
-        ):
+    if allow_private_hosts:
+        return cleaned, None
+
+    normalized_host = hostname.lower().rstrip(".")
+    if (
+        not normalized_host
+        or normalized_host == "localhost"
+        or normalized_host.endswith(".localhost")
+        or normalized_host.endswith(".local")
+        or normalized_host.endswith(".internal")
+    ):
+        raise ScraperError(
+            f"Доступ до локального або внутрішнього хоста '{hostname}' заблоковано (SSRF)."
+        )
+
+    try:
+        ip = ipaddress.ip_address(normalized_host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_disallowed_ip(ip):
             raise ScraperError(
-                f"Доступ до локального або внутрішнього хоста '{hostname}' заблоковано (SSRF)."
+                f"Доступ до приватної або службової IP-адреси '{hostname}' заблоковано (SSRF)."
+            )
+        return cleaned, None
+
+    resolved_ips = _resolve_host_ips(normalized_host, resolver_fn=resolver_fn)
+    for resolved_ip in resolved_ips:
+        if _is_disallowed_ip(resolved_ip):
+            raise ScraperError(
+                f"Домен '{hostname}' розв'язано у приватну або службову IP-адресу "
+                f"'{resolved_ip}' (SSRF)."
             )
 
-        try:
-            ip = ipaddress.ip_address(normalized_host)
-        except ValueError:
-            ip = None
+    return cleaned, str(resolved_ips[0])
 
-        if ip is not None:
-            if _is_disallowed_ip(ip):
-                raise ScraperError(
-                    f"Доступ до приватної або службової IP-адреси '{hostname}' заблоковано (SSRF)."
-                )
-        else:
-            for resolved_ip in _resolve_host_ips(normalized_host, resolver_fn=resolver_fn):
-                if _is_disallowed_ip(resolved_ip):
-                    raise ScraperError(
-                        f"Домен '{hostname}' розв'язано у приватну або службову IP-адресу "
-                        f"'{resolved_ip}' (SSRF)."
-                    )
 
+def validate_scrape_url(
+    url: str,
+    *,
+    allow_private_hosts: bool = False,
+    resolver_fn: Callable[[str], Sequence[str]] | None = None,
+) -> str:
+    """Валідує URL для скрапінгу та блокує локальні/приватні адреси і DNS-rebinding (SSRF)."""
+    cleaned, _pinned_ip = validate_and_resolve_scrape_url(
+        url,
+        allow_private_hosts=allow_private_hosts,
+        resolver_fn=resolver_fn,
+    )
     return cleaned
+
+
+def _format_host_header(hostname: str, *, scheme: str, port: int | None) -> str:
+    """Формує заголовок Host зі збереженням оригінального імені хоста і нестандартного порту."""
+    display_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{display_host}:{port}"
+    return display_host
+
+
+def _encode_sni_hostname(hostname: str) -> bytes:
+    """Кодує ім'я хоста для TLS SNI (ASCII або IDNA для інтернаціоналізованих доменів)."""
+    try:
+        return hostname.encode("ascii")
+    except UnicodeEncodeError:
+        return hostname.encode("idna")
+
+
+class _PinnedIPTransport(httpx.BaseTransport):
+    """HTTP-транспорт, що закріплює запит за перевіреним IP проти DNS-rebinding (TOCTOU)."""
+
+    def __init__(
+        self,
+        *,
+        pinned_ip: str,
+        inner: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._inner: httpx.BaseTransport = (
+            inner if inner is not None else httpx.HTTPTransport(trust_env=False)
+        )
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        original_hostname = request.url.host
+        ascii_hostname_bytes = _encode_sni_hostname(original_hostname)
+        ascii_hostname = ascii_hostname_bytes.decode("ascii")
+        scheme = request.url.scheme.lower()
+        target_host = (
+            f"[{self._pinned_ip}]"
+            if ":" in self._pinned_ip and not self._pinned_ip.startswith("[")
+            else self._pinned_ip
+        )
+        rewritten_url = request.url.copy_with(host=target_host)
+
+        headers = request.headers.copy()
+        headers["host"] = _format_host_header(
+            ascii_hostname,
+            scheme=scheme,
+            port=request.url.port,
+        )
+
+        extensions = dict(request.extensions)
+        if scheme == "https":
+            extensions["sni_hostname"] = ascii_hostname_bytes
+
+        pinned_request = httpx.Request(
+            method=request.method,
+            url=rewritten_url,
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return self._inner.handle_request(pinned_request)
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 def _extract_title(
@@ -301,7 +422,7 @@ class WebScraper(BaseParser):
         if effective_max_bytes <= 0:
             raise ScraperError("Ліміт розміру відповіді (max_bytes) має бути додатним числом.")
 
-        current_url = validate_scrape_url(
+        current_url, pinned_ip = validate_and_resolve_scrape_url(
             url,
             allow_private_hosts=self._allow_private_hosts,
             resolver_fn=self._resolver_fn,
@@ -309,39 +430,57 @@ class WebScraper(BaseParser):
         content_bytes = b""
 
         try:
-            with httpx.Client(
-                timeout=self._timeout_seconds,
-                follow_redirects=False,
-                transport=self._transport,
-            ) as client:
-                for redirect_hop in range(MAX_REDIRECTS + 1):
-                    with client.stream("GET", current_url) as response:
-                        if response.status_code in REDIRECT_STATUS_CODES:
-                            if redirect_hop >= MAX_REDIRECTS:
-                                raise ScraperError(
-                                    f"Перевищено максимальну кількість перенаправлень "
-                                    f"({MAX_REDIRECTS}) для '{current_url}'."
-                                )
-                            location = response.headers.get("location")
-                            if not location or not location.strip():
-                                raise ScraperError(
-                                    f"Сервер повернув редирект {response.status_code} без "
-                                    f"заголовка Location для '{current_url}'."
-                                )
-                            next_url = urljoin(current_url, location.strip())
-                            current_url = validate_scrape_url(
-                                next_url,
-                                allow_private_hosts=self._allow_private_hosts,
-                                resolver_fn=self._resolver_fn,
-                            )
-                            continue
+            for redirect_hop in range(MAX_REDIRECTS + 1):
+                hop_transport: httpx.BaseTransport | None
+                if self._transport is not None:
+                    hop_transport = self._transport
+                elif pinned_ip is not None:
+                    hop_transport = _PinnedIPTransport(pinned_ip=pinned_ip)
+                else:
+                    hop_transport = None
 
-                        response.raise_for_status()
-                        content_bytes = _read_stream_bounded(
-                            response,
-                            max_bytes=effective_max_bytes,
+                with (
+                    httpx.Client(
+                        timeout=self._timeout_seconds,
+                        follow_redirects=False,
+                        transport=hop_transport,
+                        trust_env=False,
+                    ) as client,
+                    client.stream("GET", current_url) as response,
+                ):
+                    if response.status_code in REDIRECT_STATUS_CODES:
+                        if redirect_hop >= MAX_REDIRECTS:
+                            raise ScraperError(
+                                f"Перевищено максимальну кількість перенаправлень "
+                                f"({MAX_REDIRECTS}) для '{current_url}'."
+                            )
+                        location = response.headers.get("location")
+                        if not location or not location.strip():
+                            raise ScraperError(
+                                f"Сервер повернув редирект {response.status_code} без "
+                                f"заголовка Location для '{current_url}'."
+                            )
+                        prev_scheme = urlparse(current_url).scheme.lower()
+                        next_url = urljoin(current_url, location.strip())
+                        next_scheme = urlparse(next_url).scheme.lower()
+                        current_url, pinned_ip = validate_and_resolve_scrape_url(
+                            next_url,
+                            allow_private_hosts=self._allow_private_hosts,
+                            resolver_fn=self._resolver_fn,
                         )
-                        break
+                        if prev_scheme == "https" and next_scheme == "http":
+                            raise ScraperError(
+                                f"Редирект зі зниженням схеми (https -> http) "
+                                f"на '{next_url}' заблоковано."
+                            )
+                        continue
+
+                    response.raise_for_status()
+                    content_bytes = _read_stream_bounded(
+                        response,
+                        max_bytes=effective_max_bytes,
+                    )
+                    break
         except ScraperError:
             raise
         except httpx.HTTPError as exc:

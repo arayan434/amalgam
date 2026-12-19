@@ -16,7 +16,9 @@ from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.core.exceptions import (
+    BackupError,
     CircuitBreakerError,
+    ManualEditProtectionError,
     PathSecurityError,
     PipelineError,
     PresetNotFoundError,
@@ -1004,3 +1006,335 @@ def test_workspace_unresolved_alert_counts(tmp_data_dir: Path) -> None:
         )
 
     assert service.get_unresolved_alert_counts() == (2, 1)
+
+
+def test_workspace_safe_restore_backup_and_export_copy(tmp_data_dir: Path) -> None:
+    import sqlite3
+
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    service.create_project(title="Restore Test", language_preset_id=preset_id)
+
+    # Перевірка export_database_copy у директорію за замовчуванням і явну
+    exported_default = service.export_database_copy()
+    assert exported_default.file_path.is_file()
+    assert exported_default.file_path.parent == tmp_data_dir / "exports"
+
+    custom_dir = tmp_data_dir / "custom_exports"
+    exported_custom = service.export_database_copy(custom_dir, filename="snapshot.db")
+    assert exported_custom.file_path == custom_dir / "snapshot.db"
+    assert exported_custom.file_path.is_file()
+
+    # Створюємо реальний v1-бекап (PRAGMA user_version=1 без projects.consecutive_failures)
+    legacy_info = service.create_backup(label="legacy_v1")
+    legacy_name = legacy_info.filename
+    legacy_path = legacy_info.file_path
+    conn = sqlite3.connect(str(legacy_path))
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute("ALTER TABLE projects DROP COLUMN consecutive_failures;")
+        conn.execute("UPDATE projects SET title = 'Legacy Novel' WHERE id = 1;")
+        conn.execute("PRAGMA user_version = 1;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Використовуємо легку заглушку планувальника для перевірки паузи/відновлення
+    events: list[str] = []
+
+    class _FakeScheduler:
+        is_running = True
+        is_paused = False
+        drain_result = True
+
+        def pause(self) -> None:
+            events.append("pause")
+            self.is_paused = True
+
+        def pause_and_wait(self, timeout_seconds: float = 10.0) -> bool:
+            del timeout_seconds
+            self.pause()
+            return self.drain_result
+
+        def resume(self) -> None:
+            events.append("resume")
+            self.is_paused = False
+
+    fake_scheduler = _FakeScheduler()
+    service.attach_scheduler(fake_scheduler)  # type: ignore[arg-type]
+
+    original_dispose = service._engine.dispose
+    dispose_count = 0
+
+    def _tracking_dispose(*args: object, **kwargs: object) -> None:
+        nonlocal dispose_count
+        dispose_count += 1
+        events.append("dispose")
+        original_dispose(*args, **kwargs)
+
+    service._engine.dispose = _tracking_dispose  # type: ignore[method-assign]
+
+    restored_path = service.restore_backup(legacy_name)
+    assert restored_path == service._settings.db_path
+    assert events[:3] == ["pause", "dispose", "resume"]
+    assert dispose_count == 1
+    assert fake_scheduler.is_paused is False
+
+    # Перевіряємо, що міграція додала відсутню колонку consecutive_failures (v1 -> v2)
+    from app.db.migrations import CURRENT_SCHEMA_VERSION, get_schema_version
+
+    assert get_schema_version(service._engine) == CURRENT_SCHEMA_VERSION
+    cards = service.list_project_cards()
+    assert len(cards) == 1
+    assert cards[0].title == "Legacy Novel"
+
+    # Навіть якщо сам backup_service.restore_backup впаде, планувальник відновлюється
+    events.clear()
+
+    def _failing_restore(
+        _name: str,
+        *,
+        before_restore: object = None,
+        after_restore: object = None,
+    ) -> Path:
+        if callable(before_restore):
+            before_restore()
+        try:
+            raise BackupError("Simulated failure")
+        finally:
+            if callable(after_restore):
+                after_restore()
+
+    service._backup_service.restore_backup = _failing_restore  # type: ignore[method-assign]
+    with pytest.raises(BackupError, match="Simulated failure"):
+        service.restore_backup(legacy_name)
+    assert events == ["pause", "dispose", "resume"]
+    assert fake_scheduler.is_paused is False
+
+
+def test_workspace_restore_aborts_when_scheduler_does_not_drain_and_unlock_missing_project(
+    tmp_data_dir: Path,
+) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    service.create_project(title="Drain Test", language_preset_id=preset_id)
+    backup = service.create_backup(label="drain_ok")
+
+    events: list[str] = []
+
+    class _BusyScheduler:
+        is_running = True
+        is_paused = False
+
+        def pause_and_wait(self, timeout_seconds: float = 10.0) -> bool:
+            del timeout_seconds
+            events.append("pause_and_wait")
+            self.is_paused = True
+            return False
+
+        def resume(self) -> None:
+            events.append("resume")
+            self.is_paused = False
+
+    busy_scheduler = _BusyScheduler()
+    service.attach_scheduler(busy_scheduler)  # type: ignore[arg-type]
+
+    dispose_called = False
+    orig_dispose = service._engine.dispose
+
+    def _spy_dispose(*args: object, **kwargs: object) -> None:
+        nonlocal dispose_called
+        dispose_called = True
+        orig_dispose(*args, **kwargs)
+
+    service._engine.dispose = _spy_dispose  # type: ignore[method-assign]
+
+    with pytest.raises(BackupError, match="фонових завдань"):
+        service.restore_backup(backup.filename)
+    assert events == ["pause_and_wait", "resume"]
+    assert busy_scheduler.is_paused is False
+    assert dispose_called is False
+
+    # Відсутній проєкт при розблокуванні Circuit Breaker -> PipelineError
+    with pytest.raises(PipelineError):
+        service.unlock_circuit_breaker(999999)
+
+
+def test_workspace_restore_keeps_default_engine_registered(tmp_data_dir: Path) -> None:
+    from app.db import session as db_session
+
+    db_session.reset_default_engine()
+    settings = Settings(data_dir=tmp_data_dir, db_filename="unity.db")
+    engine = db_session.get_engine(settings)
+    try:
+        init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+        service = WorkspaceService(engine=engine, settings=settings)
+        service.create_project(title="Unity Novel")
+        backup = service.create_backup(label="unity")
+
+        service.restore_backup(backup.filename)
+        assert db_session.get_engine(settings) is engine
+        assert service.list_project_cards()[0].title == "Unity Novel"
+    finally:
+        db_session.reset_default_engine()
+
+
+def test_workspace_stage1_stage2_force_overwrite_and_bulk_skip_manual(
+    tmp_data_dir: Path,
+) -> None:
+    service, preset_id = _setup_workspace(tmp_data_dir)
+    project = service.create_project(title="Bulk Skip", language_preset_id=preset_id)
+
+    with get_session(service._engine) as session:
+        ch_auto = Chapter(
+            project_id=project.id,
+            chapter_number=1,
+            title="Auto",
+            raw_text="Raw 1",
+            is_manually_edited=False,
+            content_hash="bs1",
+        )
+        ch_manual = Chapter(
+            project_id=project.id,
+            chapter_number=2,
+            title="Manual",
+            raw_text="Raw 2",
+            is_manually_edited=True,
+            content_hash="bs2",
+        )
+        ch_race = Chapter(
+            project_id=project.id,
+            chapter_number=3,
+            title="Race",
+            raw_text="Raw 3",
+            is_manually_edited=False,
+            content_hash="bs3",
+        )
+        session.add(ch_auto)
+        session.add(ch_manual)
+        session.add(ch_race)
+        session.flush()
+        assert ch_auto.id is not None and ch_manual.id is not None and ch_race.id is not None
+        id_auto, id_manual, id_race = ch_auto.id, ch_manual.id, ch_race.id
+
+    orch = service._orchestrator
+    orch.run_stage1 = MagicMock(  # type: ignore[method-assign]
+        return_value=Stage1Output(chapter_summary="S1")
+    )
+    orch.run_stage2 = MagicMock(  # type: ignore[method-assign]
+        return_value=Stage2Output(translation="S2")
+    )
+
+    service.run_chapter_pipeline(id_auto, mode="stage1", force_overwrite=True)
+    orch.run_stage1.assert_called_once_with(id_auto, force_overwrite=True)
+
+    service.run_chapter_pipeline(id_auto, mode="stage2", force_overwrite=True)
+    orch.run_stage2.assert_called_once_with(id_auto, force_overwrite=True)
+
+    # Масовий запуск без force_overwrite пропускає ручні глави (і pre-check, і ManualEditProtection)
+    orch.run_chapter = MagicMock(  # type: ignore[method-assign]
+        side_effect=[
+            PipelineRunResult(
+                chapter_id=id_auto,
+                final_status=ChapterStatus.EDITED,
+                paused_for_review=False,
+                flags=[],
+            ),
+            ManualEditProtectionError("Concurrent manual edit"),
+        ]
+    )
+    results = service.run_chapters_pipeline(
+        project.id,
+        [id_auto, id_manual, id_race],
+        mode="full",
+        force_overwrite=False,
+    )
+    assert [r.chapter_id for r in results] == [id_auto]
+    assert service.last_bulk_skipped_manual_count == 2
+
+    # З force_overwrite=True обробляються всі глави, лічильник скидається в 0
+    orch.run_chapter = MagicMock(  # type: ignore[method-assign]
+        return_value=PipelineRunResult(
+            chapter_id=id_auto,
+            final_status=ChapterStatus.EDITED,
+            paused_for_review=False,
+            flags=[],
+        )
+    )
+    results_forced = service.run_chapters_pipeline(
+        project.id,
+        [id_auto, id_manual],
+        mode="full",
+        force_overwrite=True,
+    )
+    assert len(results_forced) == 2
+    assert service.last_bulk_skipped_manual_count == 0
+
+
+def test_workspace_shared_gateway_and_realtime_critical_callback(tmp_data_dir: Path) -> None:
+    from app.services.supervisor import SystemEventDTO
+
+    received: list[SystemEventDTO] = []
+    settings = Settings(data_dir=tmp_data_dir)
+    engine = create_db_engine(settings.db_path)
+    init_db(engine, presets_dir=tmp_data_dir / "no_presets", settings=settings)
+
+    try:
+        service = WorkspaceService(
+            engine=engine,
+            settings=settings,
+            on_critical_alert=received.append,
+        )
+        # Перевірка спільного LLMGateway у BatchManager
+        assert service._batch_manager._llm_gateway is service._gateway
+
+        # Імітація Realtime CRITICAL-події зі шлюзу та з оркестратора
+        event_gw = SystemEvent(
+            id=101,
+            project_id=None,
+            level=EventLevel.CRITICAL,
+            category="safety_refusal",
+            message="Gateway refusal",
+            is_resolved=False,
+        )
+        event_orch = SystemEvent(
+            id=102,
+            project_id=None,
+            level=EventLevel.CRITICAL,
+            category="anchor_integrity",
+            message="Orchestrator critical",
+            is_resolved=False,
+        )
+        assert service._gateway._on_critical_event is not None
+        assert service._orchestrator._on_critical_event is not None
+        service._gateway._on_critical_event(event_gw)
+        service._orchestrator._on_critical_event(event_orch)
+
+        assert [e.message for e in received] == [
+            "Gateway refusal",
+            "Orchestrator critical",
+        ]
+
+        # Заміна колбека через публічний метод
+        replacement: list[SystemEventDTO] = []
+        service.set_critical_alert_callback(replacement.append)
+        service._gateway._on_critical_event(event_gw)
+        assert len(received) == 2
+        assert len(replacement) == 1
+    finally:
+        engine.dispose()
+
+
+def test_workspace_html_split_paragraphs_parity_with_crlf_and_whitespace() -> None:
+    from app.services.pipeline_chunking import _split_paragraphs
+    from app.services.workspace_html import _split_non_empty_paragraphs
+
+    sample = "Абзац 1.\r\n   \r\nАбзац 2.\n\t\n\n  Абзац 3.  \r\n\r\nАбзац 4."
+    assert _split_non_empty_paragraphs(sample) == _split_paragraphs(sample)
+
+    rows = build_aligned_paragraphs(sample, "D1\r\n \r\nD2\n\t\nD3\n\nD4", "F1\r\n\r\nF2")
+    assert len(rows) == 4
+    assert rows[0].raw_text == "Абзац 1."
+    assert rows[1].raw_text == "Абзац 2."
+    assert rows[1].draft_text == "D2"
+    assert rows[2].raw_text == "Абзац 3."
+    assert rows[3].raw_text == "Абзац 4."
+

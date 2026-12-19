@@ -7,13 +7,19 @@ import re
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from pydantic import SecretStr
 
-from app.core.config import DEFAULT_NVIDIA_NIM_API_BASE, Settings, get_settings
+from app.core.config import (
+    DEFAULT_NVIDIA_NIM_API_BASE,
+    Settings,
+    _detect_provider_from_model,
+    get_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,12 +76,19 @@ _PROVIDER_LABELS: dict[str, str] = {
     "nvidia_nim": "NVIDIA NIM",
 }
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
-    re.compile(r"sk-[0-9A-Za-z_-]{10,}"),
-    re.compile(r"nvapi-[0-9A-Za-z_-]{10,}"),
-    re.compile(r"(?i)(api[_-]?key|x-goog-api-key|authorization)\s*[=:]\s*\S+"),
+    re.compile(r"AIza[0-9A-Za-z_-]{8,}"),
+    re.compile(r"sk-[0-9A-Za-z_-]{8,}"),
+    re.compile(r"nvapi-[0-9A-Za-z_-]{8,}"),
+    re.compile(r"(?i)Bearer\s+\S+"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|x-goog-api-key|x-api-key|authorization|"
+        r"access_token|auth_token|token|password|secret)\s*[=:]\s*\S+"
+    ),
+    re.compile(r"(?i)[?&](?:key|api_key|token)=[^&\s'\"]+"),
 )
 _MAX_GEMINI_PAGES: int = 5
+_NEGATIVE_CACHE_TTL_SECONDS: float = 15.0
+_MAX_FETCH_WORKERS: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +118,15 @@ class ModelCatalogResultDTO:
     models: list[AvailableModelDTO]
     statuses: list[ProviderModelStatusDTO]
     from_cache: bool
+
+    @property
+    def errors(self) -> dict[str, str]:
+        """Повертає словник {provider: текст_помилки} для провайдерів із помилками."""
+        return {
+            st.provider: st.error or "недоступний"
+            for st in self.statuses
+            if st.configured and not st.ok
+        }
 
 
 def _read_secret_value(secret: SecretStr | str | None) -> str | None:
@@ -145,6 +167,7 @@ def _extract_http_error_detail(response: httpx.Response, *secrets: str | None) -
 def build_model_select_options(
     models: Sequence[AvailableModelDTO],
     *current_values: str | None,
+    catalog: ModelCatalogResultDTO | None = None,
 ) -> dict[str, str]:
     """Формує словник {model_id: мітка} для NiceGUI ui.select зі збереженням поточних значень."""
     options: dict[str, str] = {}
@@ -152,9 +175,33 @@ def build_model_select_options(
         provider_label = _PROVIDER_LABELS.get(model.provider, model.provider.title())
         options[model.id] = f"[{provider_label}] {model.display_name} ({model.id})"
 
+    status_by_provider = {st.provider: st for st in catalog.statuses} if catalog is not None else {}
+    catalog_errors = catalog.errors if catalog is not None else {}
+
     for current in current_values:
         cleaned = (current or "").strip()
-        if cleaned and cleaned not in options:
+        if not cleaned or cleaned in options:
+            continue
+
+        if catalog is None or not catalog.models:
+            options[cleaned] = f"{cleaned} (поточна)"
+            continue
+
+        provider = _detect_provider_from_model(cleaned)
+        if provider == "unknown":
+            options[cleaned] = f"{cleaned} (невідомий провайдер)"
+            continue
+
+        status = status_by_provider.get(provider)
+        if (
+            status is not None
+            and status.configured
+            and status.ok
+            and status.model_count >= 1
+            and provider not in catalog_errors
+        ):
+            options[cleaned] = f"{cleaned} (застаріла/не знайдена)"
+        else:
             options[cleaned] = f"{cleaned} (поточна)"
     return options
 
@@ -193,36 +240,55 @@ class ModelCatalogService:
         settings: Settings | None = None,
         transport: httpx.BaseTransport | None = None,
         cache_ttl_seconds: float = 300.0,
+        negative_cache_ttl_seconds: float = _NEGATIVE_CACHE_TTL_SECONDS,
         timeout_seconds: float = 10.0,
     ) -> None:
         self._settings = settings or get_settings()
         self._transport = transport
         self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._negative_cache_ttl_seconds = min(
+            self._cache_ttl_seconds,
+            max(0.0, float(negative_cache_ttl_seconds)),
+        )
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
         self._cached_result: ModelCatalogResultDTO | None = None
-        self._cached_at: float = 0.0
+        self._cached_expires_at: float = 0.0
 
-    def list_available_models(self, *, force_refresh: bool = False) -> ModelCatalogResultDTO:
-        """Повертає каталог доступних моделей із TTL-кешем або примусовим оновленням з API."""
+    def _get_fresh_cache(self) -> ModelCatalogResultDTO | None:
         with self._lock:
-            now = time.monotonic()
-            if (
-                not force_refresh
-                and self._cached_result is not None
-                and (now - self._cached_at) < self._cache_ttl_seconds
-            ):
+            if self._cached_result is not None and time.monotonic() < self._cached_expires_at:
                 return ModelCatalogResultDTO(
                     models=list(self._cached_result.models),
                     statuses=list(self._cached_result.statuses),
                     from_cache=True,
                 )
+        return None
 
-        fetched = self._fetch_all_providers()
-        with self._lock:
-            self._cached_result = fetched
-            self._cached_at = time.monotonic()
-        return fetched
+    def list_available_models(self, *, force_refresh: bool = False) -> ModelCatalogResultDTO:
+        """Повертає каталог доступних моделей із TTL-кешем та single-flight оновленням."""
+        if not force_refresh:
+            cached = self._get_fresh_cache()
+            if cached is not None:
+                return cached
+
+        with self._fetch_lock:
+            if not force_refresh:
+                cached = self._get_fresh_cache()
+                if cached is not None:
+                    return cached
+
+            fetched = self._fetch_all_providers()
+            ttl = (
+                self._negative_cache_ttl_seconds
+                if fetched.errors
+                else self._cache_ttl_seconds
+            )
+            with self._lock:
+                self._cached_result = fetched
+                self._cached_expires_at = time.monotonic() + ttl
+            return fetched
 
     def _build_client(self, *, timeout_seconds: float | None = None) -> httpx.Client:
         effective_timeout = (
@@ -233,9 +299,45 @@ class ModelCatalogService:
             kwargs["transport"] = self._transport
         return httpx.Client(**kwargs)
 
+    def _fetch_single_provider(
+        self,
+        provider: str,
+        credential: str,
+        fetcher: Any,
+    ) -> tuple[ProviderModelStatusDTO, list[AvailableModelDTO]]:
+        try:
+            provider_models: list[AvailableModelDTO] = fetcher(credential)
+        except (httpx.HTTPError, ValueError) as exc:
+            safe_error = _redact_error(str(exc) or type(exc).__name__, credential)
+            logger.warning(
+                "Не вдалося завантажити моделі провайдера %s: %s",
+                provider,
+                safe_error,
+            )
+            return (
+                ProviderModelStatusDTO(
+                    provider=provider,
+                    configured=True,
+                    ok=False,
+                    model_count=0,
+                    error=safe_error,
+                ),
+                [],
+            )
+
+        return (
+            ProviderModelStatusDTO(
+                provider=provider,
+                configured=True,
+                ok=True,
+                model_count=len(provider_models),
+            ),
+            provider_models,
+        )
+
     def _fetch_all_providers(self) -> ModelCatalogResultDTO:
         collected: dict[str, AvailableModelDTO] = {}
-        statuses: list[ProviderModelStatusDTO] = []
+        statuses_by_provider: dict[str, ProviderModelStatusDTO] = {}
 
         provider_jobs: list[tuple[str, str | None, Any]] = [
             ("gemini", _read_secret_value(self._settings.gemini_api_key), self._fetch_gemini),
@@ -257,49 +359,31 @@ class ModelCatalogService:
             ),
         ]
 
+        configured_jobs: list[tuple[str, str, Any]] = []
         for provider, credential, fetcher in provider_jobs:
             if not credential:
-                statuses.append(
-                    ProviderModelStatusDTO(
-                        provider=provider,
-                        configured=False,
-                        ok=False,
-                        model_count=0,
-                    )
-                )
-                continue
-
-            try:
-                provider_models = fetcher(credential)
-            except (httpx.HTTPError, ValueError) as exc:
-                safe_error = _redact_error(str(exc) or type(exc).__name__, credential)
-                logger.warning(
-                    "Не вдалося завантажити моделі провайдера %s: %s",
-                    provider,
-                    safe_error,
-                )
-                statuses.append(
-                    ProviderModelStatusDTO(
-                        provider=provider,
-                        configured=True,
-                        ok=False,
-                        model_count=0,
-                        error=safe_error,
-                    )
-                )
-                continue
-
-            for item in provider_models:
-                collected.setdefault(item.id, item)
-            statuses.append(
-                ProviderModelStatusDTO(
+                statuses_by_provider[provider] = ProviderModelStatusDTO(
                     provider=provider,
-                    configured=True,
-                    ok=True,
-                    model_count=len(provider_models),
+                    configured=False,
+                    ok=False,
+                    model_count=0,
                 )
-            )
+            else:
+                configured_jobs.append((provider, credential, fetcher))
 
+        if configured_jobs:
+            with ThreadPoolExecutor(max_workers=_MAX_FETCH_WORKERS) as executor:
+                futures = [
+                    executor.submit(self._fetch_single_provider, provider, credential, fetcher)
+                    for provider, credential, fetcher in configured_jobs
+                ]
+                for future in futures:
+                    status, provider_models = future.result()
+                    statuses_by_provider[status.provider] = status
+                    for item in provider_models:
+                        collected.setdefault(item.id, item)
+
+        statuses = [statuses_by_provider[provider] for provider, _, _ in provider_jobs]
         sorted_models = sorted(collected.values(), key=lambda m: (m.provider, m.id))
         return ModelCatalogResultDTO(
             models=sorted_models,

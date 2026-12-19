@@ -20,10 +20,13 @@ from app.services.workspace_service import (
     format_model_catalog_summary,
 )
 from app.ui.theme import (
+    DEFAULT_PAGE_SIZE,
     build_page_shell,
     clear_pinned_project_if_matches,
+    paginate_items,
     render_circuit_breaker_banner,
     render_empty_state,
+    render_pagination_controls,
     safe_notify,
     status_badge_meta,
 )
@@ -838,6 +841,13 @@ def _render_pipeline_controls_section(
                 summary_msg,
                 type="warning" if paused_count > 0 else "positive",
             )
+            skipped_manual = int(getattr(service, "last_bulk_skipped_manual_count", 0))
+            if skipped_manual > 0:
+                safe_notify(
+                    status_row,
+                    f"Пропущено вручну відредагованих глав (збережено правки): {skipped_manual}.",
+                    type="info",
+                )
             if not status_row.is_deleted:
                 await _invoke_refresh(on_refresh)
 
@@ -896,6 +906,8 @@ def _render_chapters_section(project_id: int, chapters: list[ChapterSummaryDTO])
         )
         return
 
+    page_state: dict[str, int] = {"page": 1}
+
     with (
         ui.card().classes("amalgam-card !min-h-0 w-full p-0 overflow-hidden"),
         ui.expansion(
@@ -904,10 +916,31 @@ def _render_chapters_section(project_id: int, chapters: list[ChapterSummaryDTO])
             icon="format_list_numbered",
             value=False,
         ).classes("w-full"),
-        ui.column().classes("w-full gap-1 max-h-[380px] overflow-y-auto px-3 pb-3 pt-1"),
     ):
-        for chapter in chapters:
-            _render_chapter_row(project_id, chapter)
+        @ui.refreshable
+        def chapters_list_body() -> None:
+            page_chapters, safe_page, total_pages = paginate_items(
+                chapters,
+                page_state["page"],
+                DEFAULT_PAGE_SIZE,
+            )
+            page_state["page"] = safe_page
+            with ui.column().classes("w-full gap-1 max-h-[380px] overflow-y-auto px-3 pb-2 pt-1"):
+                for chapter in page_chapters:
+                    _render_chapter_row(project_id, chapter)
+
+            def _on_page_change(next_page: int) -> None:
+                page_state["page"] = next_page
+                chapters_list_body.refresh()
+
+            render_pagination_controls(
+                current_page=safe_page,
+                total_pages=total_pages,
+                total_items=len(chapters),
+                on_page_change=_on_page_change,
+            )
+
+        chapters_list_body()
 
 
 __all__: list[str] = ["register_dashboard_page"]

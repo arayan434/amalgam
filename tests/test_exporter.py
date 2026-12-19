@@ -228,7 +228,10 @@ def test_export_markdown_and_txt_formats(tmp_data_dir: Path) -> None:
         assert "# Хроніки: Амальгама / Том 1" in md_text
         assert "## Глава 1. Початок" in md_text
         assert "> [Системне вікно]" in md_text
-        assert "![Ілюстрація](hero.png)" in md_text
+        assert "![Ілюстрація](novel_media/hero.png)" in md_text
+        copied_media = md_res.file_path.parent / "novel_media" / "hero.png"
+        assert copied_media.exists()
+        assert copied_media.read_bytes() == TINY_PNG_BYTES
         assert "***" in md_text
         assert "### Примітки перекладача" in md_text
         assert "Пояснення з & та *деталями*." in md_text
@@ -383,8 +386,9 @@ def test_missing_media_and_cover_resilience_preserves_placeholders(
         DefusedET.fromstring(fb2_res.file_path.read_bytes())
 
         md_text = md_res.file_path.read_text(encoding="utf-8")
-        assert "![Ілюстрація](hero.png)" in md_text
+        assert f"![Ілюстрація]({md_res.file_path.stem}_media/hero.png)" in md_text
         assert "[Ілюстрація: [[IMG:002]]]" in md_text
+        assert (md_res.file_path.parent / f"{md_res.file_path.stem}_media" / "hero.png").exists()
 
         book = epub.read_epub(str(epub_res.file_path))
         chap1_bytes = next(
@@ -484,5 +488,90 @@ def test_full_xml_xhtml_fb2_escaping_and_control_char_sanitization(tmp_data_dir:
                     assert "<script>" not in content
                     assert "<evil>" not in content
                     assert "onerror=" not in content or "&lt;img" in content
+    finally:
+        engine.dispose()
+
+
+def test_strict_media_and_cover_dir_isolation(tmp_data_dir: Path) -> None:
+    exporter, settings, project_id, engine = _setup_exporter_fixture(tmp_data_dir)
+    try:
+        # Файл усередині data_dir, але поза media_dir/covers_dir (напр. amalgam.db або logs)
+        log_file = settings.logs_dir / "secret.log"
+        log_file.write_text("SECRET", encoding="utf-8")
+
+        with get_session(engine) as session:
+            asset = session.get(MediaAsset, 1)
+            assert asset is not None
+            asset.file_path = str(log_file)
+            session.add(asset)
+
+        with pytest.raises(PathSecurityError):
+            exporter.export_book(project_id, fmt=ExportFormat.EPUB)
+
+        # Повертаємо медіа у media_dir, перевіряємо, що cover_path не може читати data/amalgam.db
+        with get_session(engine) as session:
+            asset = session.get(MediaAsset, 1)
+            assert asset is not None
+            asset.file_path = str(settings.media_dir / "hero.png")
+            session.add(asset)
+            project = session.get(Project, project_id)
+            assert project is not None
+            project.cover_path = str(settings.db_path)
+            session.add(project)
+
+        with pytest.raises(PathSecurityError):
+            exporter.export_book(project_id, fmt=ExportFormat.FB2)
+    finally:
+        engine.dispose()
+
+
+def test_img_anchors_inside_system_windows_are_rendered_not_leaked(tmp_data_dir: Path) -> None:
+    exporter, settings, project_id, engine = _setup_exporter_fixture(tmp_data_dir)
+    try:
+        with get_session(engine) as session:
+            ch1 = session.get(Chapter, 1)
+            assert ch1 is not None
+            ch1.final_text = "[Нагорода отримана\n[[IMG:001]]\n[[IMG:999]]\nОпис нагороди]"
+            session.add(ch1)
+            asset = session.get(MediaAsset, 1)
+            assert asset is not None
+            # Також перевіряємо санітизацію mime_type у FB2 <binary>
+            asset.mime_type = "image/png\x00\x07"
+            session.add(asset)
+
+        epub_res = exporter.export_book(project_id, fmt=ExportFormat.EPUB, filename="sys_img.epub")
+        fb2_res = exporter.export_book(project_id, fmt=ExportFormat.FB2, filename="sys_img.fb2")
+        md_res = exporter.export_book(project_id, fmt=ExportFormat.MD, filename="sys_img.md")
+
+        # EPUB: якір [[IMG:001]] у системному вікні став <img>, а відсутній [[IMG:999]] — заповнювач
+        book = epub.read_epub(str(epub_res.file_path))
+        chap1_bytes = next(
+            item.get_content()
+            for item in book.get_items()
+            if item.get_name() == "chap_001.xhtml"
+        )
+        chap1_html = chap1_bytes.decode("utf-8") if isinstance(chap1_bytes, bytes) else chap1_bytes
+        assert 'class="system-window"' in chap1_html
+        assert '<img src="images/img_001.png"' in chap1_html
+        assert "[Ілюстрація: [[IMG:999]]]" in chap1_html
+
+        # FB2: валідний XML, mime_type санітизований, <image> всередині <cite>
+        fb2_bytes = fb2_res.file_path.read_bytes()
+        root = DefusedET.fromstring(fb2_bytes)
+        cites = [el for el in root.iter() if _strip_ns(el.tag) == "cite"]
+        assert cites
+        cite_images = [el for el in cites[0].iter() if _strip_ns(el.tag) == "image"]
+        assert len(cite_images) == 1
+        assert "[Ілюстрація: [[IMG:999]]]" in fb2_res.file_path.read_text(encoding="utf-8")
+        binaries = [
+            el for el in root if _strip_ns(el.tag) == "binary" and el.attrib["id"] != "cover"
+        ]
+        assert binaries[0].attrib["content-type"] == "image/png"
+
+        # MD: якір замінено на посилання до sys_img_media/hero.png, а не залишено [[IMG:001]]
+        md_text = md_res.file_path.read_text(encoding="utf-8")
+        assert "> ![Ілюстрація](sys_img_media/hero.png)" in md_text
+        assert "> [Ілюстрація: [[IMG:999]]]" in md_text
+        assert (settings.resolved_data_dir / "exports" / "sys_img_media" / "hero.png").exists()
     finally:
         engine.dispose()

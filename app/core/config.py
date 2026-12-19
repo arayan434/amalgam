@@ -121,6 +121,10 @@ class Settings(BaseSettings):
     max_upload_size_bytes: int = Field(default=MAX_UPLOAD_SIZE_BYTES, gt=0)
     sqlite_busy_timeout_ms: int = Field(default=15_000, ge=1000)
     backup_retention_count: int = Field(default=5, ge=1)
+    secondary_backup_dir: Path | None = Field(default=None)
+    weekly_backup_retention_count: int = Field(default=4, ge=0)
+    app_auth_token: SecretStr | None = Field(default=None)
+    batch_http_timeout_seconds: float = Field(default=60.0, gt=0)
 
     # Параметри LLMGateway та Watchdog / Circuit Breaker
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
@@ -157,6 +161,14 @@ class Settings(BaseSettings):
     def backups_dir(self) -> Path:
         """Директорія резервних копій БД."""
         return self.resolved_data_dir / "backups"
+
+    @property
+    def resolved_secondary_backup_dir(self) -> Path | None:
+        """Повертає абсолютний шлях до вторинної директорії резервних копій або None."""
+        if self.secondary_backup_dir is None:
+            return None
+        candidate = self.secondary_backup_dir
+        return (candidate if candidate.is_absolute() else self.base_dir / candidate).resolve()
 
     @property
     def covers_dir(self) -> Path:

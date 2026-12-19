@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -160,38 +159,44 @@ def _is_cjk_or_hangul(ch: str) -> bool:
     )
 
 
-def _is_latin_or_cyrillic(ch: str) -> bool:
-    """Повертає True для літер латиниці та кирилиці."""
-    if not ch.isalpha():
-        return False
-    name = unicodedata.name(ch, "")
-    return "LATIN" in name or "CYRILLIC" in name
+def _is_non_cjk_word_char(ch: str) -> bool:
+    """Повертає True для алфавітно-цифрового символу, що не належить до CJK/Hangul."""
+    return ch.isalnum() and not _is_cjk_or_hangul(ch)
 
 
 def _requires_word_boundary(needle: str) -> bool:
-    """Повертає True для ключів із латиниці/кирилиці (без CJK/Hangul)."""
-    has_latin_or_cyrillic = False
-    for ch in needle:
-        if _is_cjk_or_hangul(ch):
-            return False
-        if _is_latin_or_cyrillic(ch):
-            has_latin_or_cyrillic = True
-    return has_latin_or_cyrillic
+    """Повертає True, якщо ліва або права межа ключа є не-CJK словесним символом."""
+    if not needle:
+        return False
+    return _is_non_cjk_word_char(needle[0]) or _is_non_cjk_word_char(needle[-1])
 
 
-def _has_word_boundary(text: str, start_idx: int, end_idx: int) -> bool:
-    """Перевіряє, що символи навколо [start_idx..end_idx] не є алфавітно-цифровими."""
-    if start_idx > 0 and text[start_idx - 1].isalnum():
+def _has_word_boundary(
+    text: str,
+    start_idx: int,
+    end_idx: int,
+    *,
+    check_left: bool = True,
+    check_right: bool = True,
+) -> bool:
+    """Перевіряє, що не-CJK символи навколо [start_idx..end_idx] не зливаються в інше слово."""
+    if check_left and start_idx > 0 and _is_non_cjk_word_char(text[start_idx - 1]):
         return False
     next_idx = end_idx + 1
-    return not (next_idx < len(text) and text[next_idx].isalnum())
+    return not (
+        check_right
+        and next_idx < len(text)
+        and _is_non_cjk_word_char(text[next_idx])
+    )
 
 
 def _build_needle_automaton(needle_map: dict[str, set[int]]) -> ahocorasick.Automaton:
     """Будує та компілює автомат Ахо — Корасік із метаданими перевірки меж слів."""
     automaton = ahocorasick.Automaton()
     for needle, term_ids in needle_map.items():
-        automaton.add_word(needle, (len(needle), _requires_word_boundary(needle), term_ids))
+        check_left = bool(needle) and _is_non_cjk_word_char(needle[0])
+        check_right = bool(needle) and _is_non_cjk_word_char(needle[-1])
+        automaton.add_word(needle, (len(needle), check_left, check_right, term_ids))
     automaton.make_automaton()
     return automaton
 
@@ -200,12 +205,18 @@ def _iter_matched_term_ids(
     automaton: ahocorasick.Automaton,
     text: str,
 ) -> Iterator[set[int]]:
-    """Ітерує множини term_id з урахуванням меж слів для латиниці/кирилиці."""
+    """Ітерує множини term_id з урахуванням не-CJK меж слів."""
     lowered = text.lower()
-    for end_idx, (needle_len, needs_boundary, term_ids) in automaton.iter(lowered):
-        if needs_boundary:
+    for end_idx, (needle_len, check_left, check_right, term_ids) in automaton.iter(lowered):
+        if check_left or check_right:
             start_idx = end_idx - needle_len + 1
-            if not _has_word_boundary(lowered, start_idx, end_idx):
+            if not _has_word_boundary(
+                lowered,
+                start_idx,
+                end_idx,
+                check_left=check_left,
+                check_right=check_right,
+            ):
                 continue
         yield term_ids
 

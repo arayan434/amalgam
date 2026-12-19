@@ -261,7 +261,7 @@ def _render_project_models_form(
     with ui.row().classes("items-center gap-1 text-xs text-[var(--amalgam-text-muted)]"):
         ui.label("Створити або змінити мовні профілі можна в")
         ui.link("Налаштуваннях програми", target="/settings").classes(
-            "text-[var(--amalgam-primary)] underline"
+            "text-[var(--amalgam-accent)] underline"
         )
     autopilot_switch = ui.switch("Автопілот конвеєра", value=card.autopilot_mode)
 

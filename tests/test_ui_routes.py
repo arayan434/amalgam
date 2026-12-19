@@ -566,3 +566,61 @@ def test_safe_notify_and_header_alerts_provider(monkeypatch: pytest.MonkeyPatch)
         assert theme_module.get_header_alerts_provider() is _provider
     finally:
         theme_module.set_header_alerts_provider(previous)
+
+
+def test_theme_tokens_and_paginate_items_helper() -> None:
+    css = theme_module.AMALGAM_THEME_CSS
+    assert "--amalgam-accent: #1d4ed8;" in css
+    assert "body.body--dark" in css
+    dark_section = css.split("body.body--dark", maxsplit=1)[1]
+    assert "--amalgam-accent:" in dark_section
+    assert ".amalgam-code {" in css
+    assert "var(--amalgam-surface-alt)" in css
+    assert "var(--amalgam-border-subtle)" in css
+
+    assert theme_module.paginate_items([], 1, 50) == ([], 1, 1)
+    assert theme_module.paginate_items([1, 2, 3], 1, 50) == ([1, 2, 3], 1, 1)
+
+    sample = list(range(1, 121))
+    page1, cur1, total1 = theme_module.paginate_items(sample, 1, 50)
+    assert (cur1, total1, len(page1), page1[0], page1[-1]) == (1, 3, 50, 1, 50)
+
+    page3, cur3, total3 = theme_module.paginate_items(sample, 99, 50)
+    assert (cur3, total3, len(page3), page3[0], page3[-1]) == (3, 3, 20, 101, 120)
+
+    page_low, cur_low, _ = theme_module.paginate_items(sample, -5, 0)
+    assert (cur_low, len(page_low), page_low[0]) == (1, 1, 1)
+
+
+def test_reader_and_supervisor_reexports_after_split() -> None:
+    for symbol in (
+        "register_reader_page",
+        "_filter_chapters",
+        "_format_char_hint",
+        "_format_stage_file_stats",
+        "_paginate_items",
+    ):
+        assert callable(getattr(reader_module, symbol))
+
+    for symbol in (
+        "register_supervisor_page",
+        "_build_finding_deep_link",
+        "_resolve_event_and_refresh",
+        "_handle_deep_audit_click",
+        "_handle_unlock_breaker",
+        "_resolve_initial_audit_project_id",
+        "_normalize_event_level_filter",
+    ):
+        assert callable(getattr(supervisor_page_module, symbol))
+
+
+def test_dark_mode_contrast_uses_accent_token_instead_of_primary() -> None:
+    settings_src = (UI_DIR / "settings_page.py").read_text(encoding="utf-8")
+    assert "text-[var(--amalgam-accent)]" in settings_src
+    assert "text-[var(--amalgam-primary)]" not in settings_src
+
+    dialogs_src = (UI_DIR / "reader_tools_dialogs.py").read_text(encoding="utf-8")
+    assert "ring-[var(--amalgam-accent)]" in dialogs_src
+    assert "border-[var(--amalgam-accent)]" in dialogs_src
+    assert "ring-[var(--amalgam-primary)]" not in dialogs_src
+    assert "border-[var(--amalgam-primary)]" not in dialogs_src

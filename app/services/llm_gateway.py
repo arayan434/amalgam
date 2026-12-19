@@ -20,17 +20,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, func
+from sqlalchemy import Engine, func, update
 from sqlmodel import col, select
 
 from app.core.config import Settings, get_settings, normalize_litellm_model_name
 from app.core.exceptions import (
     CircuitBreakerError,
     LLMProviderError,
+    PipelineError,
     SafetyRefusalError,
 )
 from app.db.models import (
     ApiUsageLog,
+    BatchJob,
     Chapter,
     ChapterStatus,
     EventLevel,
@@ -367,14 +369,22 @@ class LLMGateway:
         settings: Settings | None = None,
         completion_fn: CompletionCallable | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        on_critical_event: Callable[[SystemEvent], None] | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._engine = engine or get_engine(self._settings)
         self._completion_fn: CompletionCallable | None = completion_fn
         self._sleep_fn = sleep_fn
+        self._on_critical_event = on_critical_event
         self._lock = threading.Lock()
-        self._consecutive_failures: dict[int, int] = {}
         self._provider_last_request_at: dict[str, float] = {}
+
+    def set_critical_alert_callback(
+        self,
+        callback: Callable[[SystemEvent], None] | None,
+    ) -> None:
+        """Встановлює або знімає колбек для CRITICAL-подій шлюзу LLM."""
+        self._on_critical_event = callback
 
     @staticmethod
     def estimate_cost_usd(
@@ -498,6 +508,19 @@ class LLMGateway:
                 finish_reason=finish_reason,
             )
 
+        if finish_reason.strip().lower() == "length":
+            logger.warning(
+                "Відповідь LLM обрізано через ліміт токенів (finish_reason=length, "
+                "project_id=%d, chapter_id=%s, stage=%s, model=%s, max_tokens=%d, "
+                "output_tokens=%d).",
+                project_id,
+                chapter_id,
+                stage,
+                model,
+                resolved_max_tokens,
+                output_tokens,
+            )
+
         self.check_output_watchdog(
             project_id=project_id,
             chapter_id=chapter_id,
@@ -507,7 +530,7 @@ class LLMGateway:
             source_token_estimate=source_token_estimate,
             stage=stage,
         )
-        self._reset_failure_counter(project_id)
+        self.reset_failure_counter(project_id)
 
         return LLMResponse(
             content=content,
@@ -541,6 +564,38 @@ class LLMGateway:
             stage=stage,
         )
 
+    def check_circuit_breaker_and_budget(
+        self,
+        project_id: int,
+        *,
+        chapter_id: int | None = None,
+    ) -> None:
+        """Публічна перевірка стану Circuit Breaker та бюджету токенів перед запуском."""
+        self._ensure_circuit_breaker_open(project_id, chapter_id=chapter_id)
+
+    def record_failure(
+        self,
+        *,
+        project_id: int,
+        chapter_id: int | None = None,
+        detail: str,
+    ) -> None:
+        """Реєструє збій API/Batch/парсингу у персистентному лічильнику Circuit Breaker."""
+        self._register_failure(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            detail=detail,
+        )
+
+    def reset_failure_counter(self, project_id: int) -> None:
+        """Скидає лічильник послідовних збоїв проєкту в БД."""
+        with self._lock, get_session(self._engine) as session:
+            session.execute(
+                update(Project)
+                .where(col(Project.id) == project_id)
+                .values(consecutive_failures=0)
+            )
+
     def record_parsing_failure(
         self,
         project_id: int,
@@ -556,15 +611,38 @@ class LLMGateway:
         )
 
     def unlock_circuit_breaker(self, project_id: int) -> None:
-        """Розблоковує конвеєр проєкту та фіксує точку скидання ліміту токенів."""
-        with self._lock:
-            self._consecutive_failures[project_id] = 0
-
-        with get_session(self._engine) as session:
+        """Атомарно розблоковує конвеєр, скидає лічильник збоїв і відновлює paused_cb пакети."""
+        with self._lock, get_session(self._engine) as session:
             project = session.get(Project, project_id)
-            if project is not None:
-                project.circuit_breaker_tripped = False
-                session.add(project)
+            if project is None:
+                raise PipelineError(f"Проєкт id={project_id} не знайдено.")
+
+            project.circuit_breaker_tripped = False
+            project.consecutive_failures = 0
+            session.add(project)
+
+            unresolved_cb_events = list(
+                session.exec(
+                    select(SystemEvent)
+                    .where(SystemEvent.project_id == project_id)
+                    .where(SystemEvent.category == "circuit_breaker")
+                    .where(col(SystemEvent.is_resolved).is_(False))
+                ).all()
+            )
+            for evt in unresolved_cb_events:
+                evt.is_resolved = True
+                session.add(evt)
+
+            paused_jobs = list(
+                session.exec(
+                    select(BatchJob)
+                    .where(BatchJob.project_id == project_id)
+                    .where(BatchJob.status == "paused_cb")
+                ).all()
+            )
+            for job in paused_jobs:
+                job.status = "in_progress"
+                session.add(job)
 
             max_log_id = int(
                 session.exec(
@@ -723,17 +801,19 @@ class LLMGateway:
                 if chapter is not None:
                     chapter.status = ChapterStatus.ERROR
                     session.add(chapter)
-            session.add(
-                SystemEvent(
-                    project_id=project_id,
-                    chapter_id=chapter_id,
-                    level=EventLevel.CRITICAL,
-                    category="safety_refusal",
-                    message=message,
-                    is_resolved=False,
-                )
+            event = SystemEvent(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                level=EventLevel.CRITICAL,
+                category="safety_refusal",
+                message=message,
+                is_resolved=False,
             )
+            session.add(event)
+            session.flush()
+            session.refresh(event)
 
+        self._notify_critical_event(event)
         raise SafetyRefusalError(
             message,
             finish_reason=finish_reason,
@@ -813,10 +893,19 @@ class LLMGateway:
         chapter_id: int | None,
         detail: str,
     ) -> None:
-        """Збільшує лічильник послідовних збоїв і активує Circuit Breaker при > N збоях."""
-        with self._lock:
-            count = self._consecutive_failures.get(project_id, 0) + 1
-            self._consecutive_failures[project_id] = count
+        """Збільшує лічильник послідовних збоїв у БД і активує Circuit Breaker при > N збоях."""
+        with self._lock, get_session(self._engine) as session:
+            session.execute(
+                update(Project)
+                .where(col(Project.id) == project_id)
+                .values(consecutive_failures=col(Project.consecutive_failures) + 1)
+            )
+            raw_count = session.exec(
+                select(Project.consecutive_failures).where(col(Project.id) == project_id)
+            ).first()
+            if raw_count is None:
+                return
+            count = int(raw_count)
 
         if count > self._settings.circuit_breaker_max_consecutive_failures:
             self._trip_circuit_breaker(
@@ -830,9 +919,18 @@ class LLMGateway:
                 ),
             )
 
-    def _reset_failure_counter(self, project_id: int) -> None:
-        with self._lock:
-            self._consecutive_failures[project_id] = 0
+    def _notify_critical_event(self, event: SystemEvent) -> None:
+        callback = self._on_critical_event
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception as exc:
+            logger.warning(
+                "Помилка під час виклику on_critical_event для події id=%s: %s",
+                event.id,
+                exc,
+            )
 
     def _trip_circuit_breaker(
         self,
@@ -842,10 +940,12 @@ class LLMGateway:
         reason: str,
         message: str,
     ) -> None:
-        """Блокує проєкт у БД, записує CRITICAL-подію та кидає CircuitBreakerError."""
-        with get_session(self._engine) as session:
+        """Блокує проєкт у БД, записує CRITICAL-подію (без дублів) та кидає CircuitBreakerError."""
+        event: SystemEvent | None = None
+        with self._lock, get_session(self._engine) as session:
             project = session.get(Project, project_id)
-            if project is not None:
+            already_tripped = bool(project is not None and project.circuit_breaker_tripped)
+            if project is not None and not already_tripped:
                 project.circuit_breaker_tripped = True
                 session.add(project)
             if chapter_id is not None:
@@ -853,8 +953,8 @@ class LLMGateway:
                 if chapter is not None:
                     chapter.status = ChapterStatus.ERROR
                     session.add(chapter)
-            session.add(
-                SystemEvent(
+            if not already_tripped:
+                event = SystemEvent(
                     project_id=project_id,
                     chapter_id=chapter_id,
                     level=EventLevel.CRITICAL,
@@ -862,8 +962,12 @@ class LLMGateway:
                     message=message,
                     is_resolved=False,
                 )
-            )
+                session.add(event)
+                session.flush()
+                session.refresh(event)
 
+        if event is not None:
+            self._notify_critical_event(event)
         raise CircuitBreakerError(message, reason=reason, project_id=project_id)
 
     def _record_usage(

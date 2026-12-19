@@ -17,7 +17,14 @@ from app.services.workspace_service import (
     GlossaryTermDTO,
     WorkspaceService,
 )
-from app.ui.theme import build_page_shell, render_empty_state, status_badge_meta
+from app.ui.theme import (
+    DEFAULT_PAGE_SIZE,
+    build_page_shell,
+    paginate_items,
+    render_empty_state,
+    render_pagination_controls,
+    status_badge_meta,
+)
 
 _CATEGORY_OPTIONS: dict[str, str] = {
     "character": "Персонаж",
@@ -53,6 +60,7 @@ class _GlossaryPageState:
     highlighted_term_id: int | None = None
     has_scrolled_to_term: bool = False
     search_timer: ui.timer | None = None
+    current_page: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -753,12 +761,14 @@ def _render_action_bar(
 
         def _fire_search() -> None:
             state.search_timer = None
+            state.current_page = 1
             on_refresh()
 
         state.search_timer = ui.timer(_SEARCH_DEBOUNCE_SECONDS, _fire_search, once=True)
 
     def _on_status_change(e: events.ValueChangeEventArguments) -> None:
         state.status_filter = str(e.value or "all")
+        state.current_page = 1
         on_refresh()
 
     with ui.card().classes("amalgam-card w-full p-4 gap-3"):
@@ -843,14 +853,38 @@ def register_glossary_page(service: WorkspaceService) -> None:
                 return
 
             state.selected_ids.intersection_update({t.id for t in terms})
+            if state.highlighted_term_id is not None and not state.has_scrolled_to_term:
+                for idx, term in enumerate(terms):
+                    if term.id == state.highlighted_term_id:
+                        state.current_page = (idx // DEFAULT_PAGE_SIZE) + 1
+                        break
+
+            page_terms, safe_page, total_pages = paginate_items(
+                terms,
+                state.current_page,
+                DEFAULT_PAGE_SIZE,
+            )
+            state.current_page = safe_page
+
             with ui.column().classes("w-full gap-3"):
-                for term in terms:
+                for term in page_terms:
                     _render_term_card(service, project_id, term, state, terms_list.refresh)
+
+            def _on_page_change(next_page: int) -> None:
+                state.current_page = next_page
+                terms_list.refresh()
+
+            render_pagination_controls(
+                current_page=safe_page,
+                total_pages=total_pages,
+                total_items=len(terms),
+                on_page_change=_on_page_change,
+            )
 
             if (
                 state.highlighted_term_id is not None
                 and not state.has_scrolled_to_term
-                and any(t.id == state.highlighted_term_id for t in terms)
+                and any(t.id == state.highlighted_term_id for t in page_terms)
             ):
                 state.has_scrolled_to_term = True
                 _scroll_to_highlighted_term(state.highlighted_term_id)
